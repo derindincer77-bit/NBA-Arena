@@ -25,6 +25,7 @@ app.use(express.static(path.join(__dirname, "..", "public"), {
   etag: true,
   setHeaders(res, filePath) {
     if (path.basename(filePath) === "index.html") res.setHeader("Cache-Control", "no-cache");
+    else if (/\.(?:css|js)$/i.test(filePath)) res.setHeader("Cache-Control", "public, max-age=604800, immutable");
   }
 }));
 
@@ -354,7 +355,7 @@ async function fetchPlayerSeasonStats(espnId, force = false) {
   if (!espnId) return null;
   const key = String(espnId);
   const cached = playerStatsCache.get(key);
-  if (!force && cached && Date.now() - cached.at < PLAYER_STATS_CACHE_MS) return cached.stats;
+  if (!force && cached && Date.now() - cached.at < (cached.stats ? PLAYER_STATS_CACHE_MS : 20 * 60 * 1000)) return cached.stats;
 
   // Prefer the direct season-statistics endpoint; use overview only as a fallback.
   const urls = [
@@ -508,6 +509,26 @@ function refreshCurrentPlayers() {
           for (const athlete of athletes) {
             const player = normaliseRosterAthlete(athlete, team);
             if (player) collected.push(player);
+          }
+          // Soğuk başlangıçta tüm 30 takımın bitmesini bekleme: 100+ oyuncuya ulaşınca
+          // geçici kadroyu sun; kalan takımlar arka planda tamamlanmaya devam etsin.
+          if (!previousRosterCache && collected.length >= 100) {
+            const partialMap = new Map();
+            for (const item of collected) partialMap.set(item.espnId || `${item.teamAbbr}:${item.id}`, item);
+            const partialPlayers = [...partialMap.values()];
+            if (partialPlayers.length > 100) {
+              rosterCache = {
+                players: partialPlayers, source: "ESPN", count: partialPlayers.length,
+                salaryCount: partialPlayers.filter(p => p.salary != null).length,
+                salarySeason: "2026-27", statsReady: false,
+                statsCount: partialPlayers.filter(p => p.ppg != null || p.rpg != null || p.apg != null).length,
+                teamsLoaded: successfulTeams, totalTeams: teams.length,
+                failedTeams: failedTeams.map(x => x.abbr), updatedAt: new Date().toISOString(),
+                salaryUpdatedAt: new Date().toISOString(), rosterLoading: true,
+                warning: "NBA kadroları arka planda tamamlanıyor."
+              };
+              rosterCacheAt = Date.now();
+            }
           }
         } catch (error) {
           failedTeams.push({ abbr: team.abbr, error: error.message });
@@ -757,6 +778,152 @@ app.get("/api/players/stats-status", async (req, res) => {
   }
 });
 
+app.get("/api/players/weekly-leaders", async (req, res) => {
+  const now = new Date();
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const start = new Date(end.getTime() - 6 * 24 * 60 * 60 * 1000);
+  const dateKey = d => d.toISOString().slice(0, 10).replace(/-/g, "");
+  const days = Array.from({ length: 7 }, (_, index) => dateKey(new Date(start.getTime() + index * 24 * 60 * 60 * 1000)));
+  const from = days[0], to = days[days.length - 1];
+  const cacheKey = `weekly-player-leaders:${from}:${to}`;
+  const cached = readEndpointCache(cacheKey, 5 * 60 * 1000);
+  if (cached) return res.json(cached);
+
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const eventsById = new Map();
+  const scoreboardErrors = [];
+  try {
+    // ESPN Site API is more reliable with one calendar date per scoreboard request.
+    for (const date of days) {
+      try {
+        const board = await espn(`/scoreboard?dates=${date}&limit=100`);
+        for (const event of board.events || []) {
+          if (event.id && (event.status?.type?.state === "post" || event.status?.type?.completed === true)) {
+            eventsById.set(String(event.id), event);
+          }
+        }
+      } catch (error) {
+        scoreboardErrors.push(`${date}: ${error.message}`);
+      }
+      await pause(180);
+    }
+
+    const events = [...eventsById.values()].sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+    const totals = new Map();
+    let nextIndex = 0;
+    let summariesRead = 0;
+    let playerRowsRead = 0;
+
+    const parseNumber = value => {
+      if (value === null || value === undefined || value === "") return null;
+      const parsed = Number(String(value).replace(/,/g, "").replace(/[^0-9.+-]/g, ""));
+      return Number.isFinite(parsed) ? parsed : null;
+    };
+    const minutesPlayed = value => {
+      const raw = String(value ?? "").trim().toUpperCase();
+      if (!raw || raw.includes("DNP") || raw.includes("NWT") || raw.includes("INACTIVE")) return raw ? 0 : null;
+      if (raw.includes(":")) {
+        const parts = raw.split(":");
+        const mins = Number(parts[0]), secs = Number(parts[1]);
+        return Number.isFinite(mins) && Number.isFinite(secs) ? mins + secs / 60 : null;
+      }
+      return parseNumber(raw);
+    };
+
+    const workers = Array.from({ length: 3 }, async () => {
+      while (nextIndex < events.length) {
+        const event = events[nextIndex++];
+        try {
+          const summaryCacheKey = `weekly-event-summary:${event.id}`;
+          let summary = readEndpointCache(summaryCacheKey, 6 * 60 * 60 * 1000);
+          if (!summary) {
+            summary = await espn(`/summary?event=${encodeURIComponent(event.id)}`);
+            writeEndpointCache(summaryCacheKey, summary);
+          }
+          summariesRead++;
+          const teamBlocks = Array.isArray(summary.boxscore?.players) ? summary.boxscore.players : [];
+          const seenInGame = new Set();
+
+          for (const block of teamBlocks) {
+            const team = block.team || {};
+            for (const group of block.statistics || []) {
+              const headers = (group.names || group.labels || group.keys || []).map(value => String(value).trim().toUpperCase());
+              const pointsIndex = headers.findIndex(value => value === "PTS" || value === "POINTS");
+              const minutesIndex = headers.findIndex(value => value === "MIN" || value === "MINUTES");
+              const rows = group.athletes || group.players || [];
+
+              for (const row of rows) {
+                const athlete = row.athlete || row.player || row;
+                const name = athlete.displayName || athlete.fullName || athlete.name || "";
+                const id = String(athlete.id || athlete.uid || "");
+                const identity = id || name.toLowerCase();
+                if (!identity || seenInGame.has(identity)) continue;
+
+                const values = Array.isArray(row.stats) ? row.stats : (Array.isArray(row.values) ? row.values : (Array.isArray(row.displayValues) ? row.displayValues : []));
+                let points = pointsIndex >= 0 ? parseNumber(values[pointsIndex]) : null;
+                if (points === null && Array.isArray(row.statistics)) {
+                  const pointStat = row.statistics.find(stat => /^(PTS|POINTS)$/i.test(String(stat.name || stat.abbreviation || stat.label || "")));
+                  if (pointStat) points = parseNumber(pointStat.value ?? pointStat.displayValue);
+                }
+                if (points === null && row.stats && !Array.isArray(row.stats) && typeof row.stats === "object") {
+                  const pointKey = Object.keys(row.stats).find(key => /^(PTS|POINTS)$/i.test(key));
+                  if (pointKey) points = parseNumber(row.stats[pointKey]?.value ?? row.stats[pointKey]?.displayValue ?? row.stats[pointKey]);
+                }
+                if (points === null) continue;
+                const played = minutesIndex >= 0 ? minutesPlayed(values[minutesIndex]) : null;
+                if (played === 0 && points === 0) continue;
+                seenInGame.add(identity);
+                playerRowsRead++;
+
+                const playerKey = id || name.toLowerCase();
+                if (!totals.has(playerKey)) totals.set(playerKey, {
+                  id: id || name, espnId: id || null, name,
+                  team: team.displayName || team.name || "",
+                  teamAbbr: team.abbreviation || "",
+                  position: athlete.position?.abbreviation || athlete.position?.name || "NBA",
+                  headshot: athlete.headshot?.href || athlete.headshot || (id ? `https://a.espncdn.com/i/headshots/nba/players/full/${id}.png` : ""),
+                  points: 0, games: 0
+                });
+                const item = totals.get(playerKey);
+                item.points += points;
+                item.games += 1;
+                if (team.displayName || team.abbreviation) {
+                  item.team = team.displayName || item.team;
+                  item.teamAbbr = team.abbreviation || item.teamAbbr;
+                }
+              }
+            }
+          }
+        } catch (error) {
+          console.warn(`Haftalık lider özeti alınamadı (${event.id}):`, error.message);
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    const leaders = [...totals.values()]
+      .map(item => ({ ...item, ppg: item.games ? item.points / item.games : 0 }))
+      .filter(item => item.games > 0)
+      .sort((a, b) => b.ppg - a.ppg || b.points - a.points)
+      .slice(0, 10);
+
+    const result = {
+      leaders,
+      source: "ESPN box score summaries",
+      gamesIncluded: events.length,
+      summariesRead,
+      playerRowsRead,
+      range: { from: `${from.slice(0,4)}-${from.slice(4,6)}-${from.slice(6,8)}`, to: `${to.slice(0,4)}-${to.slice(4,6)}-${to.slice(6,8)}` },
+      warning: leaders.length ? "" : (events.length ? "ESPN maç özetlerinde oyuncu box score satırı alınamadı." : (scoreboardErrors.length ? `ESPN skor servisine erişilemedi: ${scoreboardErrors[0]}` : "Bu tarih aralığında tamamlanmış NBA maçı bulunamadı.")),
+      scoreboardErrors,
+      updatedAt: new Date().toISOString()
+    };
+    if (leaders.length) writeEndpointCache(cacheKey, result);
+    res.json(result);
+  } catch (error) {
+    res.status(502).json({ error: "Haftalık oyuncu sayı ortalamaları şu anda alınamıyor.", details: error.message, scoreboardErrors });
+  }
+});
 app.get("/api/players/:id", async (req, res) => {
   try {
     const rosterData = await loadCurrentPlayers();
@@ -859,10 +1026,89 @@ app.get("/api/players/:id/development", async (req, res) => {
 });
 
 const endpointCache = new Map();
-function readEndpointCache(key, ttl) { const entry = endpointCache.get(key); return entry && Date.now() - entry.at < ttl ? entry.data : null; }
-function writeEndpointCache(key, data) { endpointCache.set(key, { at: Date.now(), data }); }
+const endpointRefreshJobs = new Map();
+const endpointCacheFile = path.join(__dirname, "..", "data", "nba-arena-endpoint-cache.json");
+let endpointCachePersistTimer = null;
+const ENDPOINT_CACHE_DISK_MAX_AGE = 48 * 60 * 60 * 1000;
 
+function isPersistableEndpointKey(key) {
+  return key.startsWith("scores:") || key.startsWith("game-summary:") || key.startsWith("weekly-player-leaders:") || key === "news" || key === "standings";
+}
 
+function loadEndpointCache() {
+  try {
+    if (!fs.existsSync(endpointCacheFile)) return;
+    const saved = JSON.parse(fs.readFileSync(endpointCacheFile, "utf8"));
+    if (saved.version !== 1 || !Array.isArray(saved.entries)) return;
+    for (const item of saved.entries) {
+      if (!Array.isArray(item) || item.length !== 2) continue;
+      const [key, entry] = item;
+      if (typeof key !== "string" || !isPersistableEndpointKey(key) || !entry || !entry.data) continue;
+      if (Date.now() - Number(entry.at || 0) <= ENDPOINT_CACHE_DISK_MAX_AGE) endpointCache.set(key, entry);
+    }
+  } catch (error) {
+    console.warn("NBA Arena API cache could not be loaded:", error.message);
+  }
+}
+
+function persistEndpointCacheNow() {
+  if (endpointCachePersistTimer) {
+    clearTimeout(endpointCachePersistTimer);
+    endpointCachePersistTimer = null;
+  }
+  try {
+    const entries = [...endpointCache.entries()]
+      .filter(([key, entry]) => isPersistableEndpointKey(key) && Date.now() - Number(entry.at || 0) <= ENDPOINT_CACHE_DISK_MAX_AGE)
+      .sort((a, b) => Number(b[1].at || 0) - Number(a[1].at || 0));
+    const games = entries.filter(([key]) => key.startsWith("game-summary:")).slice(0, 12);
+    const other = entries.filter(([key]) => !key.startsWith("game-summary:")).slice(0, 18);
+    const payload = JSON.stringify({ version: 1, entries: [...games, ...other] });
+    fs.mkdirSync(path.dirname(endpointCacheFile), { recursive: true });
+    const tempPath = `${endpointCacheFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tempPath, payload, "utf8");
+    try { fs.renameSync(tempPath, endpointCacheFile); }
+    catch (renameError) {
+      fs.copyFileSync(tempPath, endpointCacheFile);
+      fs.unlinkSync(tempPath);
+    }
+  } catch (error) {
+    console.warn("NBA Arena API cache could not be saved:", error.message);
+  }
+}
+
+function scheduleEndpointCachePersist() {
+  if (endpointCachePersistTimer) return;
+  endpointCachePersistTimer = setTimeout(persistEndpointCacheNow, 700);
+  if (typeof endpointCachePersistTimer.unref === "function") endpointCachePersistTimer.unref();
+}
+
+function readEndpointCache(key, ttl) {
+  const entry = endpointCache.get(key);
+  return entry && Date.now() - entry.at < ttl ? entry.data : null;
+}
+
+function writeEndpointCache(key, data) {
+  endpointCache.set(key, { at: Date.now(), data });
+  if (endpointCache.size > 100) {
+    const oldest = [...endpointCache.entries()].sort((a, b) => Number(a[1].at || 0) - Number(b[1].at || 0));
+    for (const [oldKey] of oldest.slice(0, endpointCache.size - 100)) endpointCache.delete(oldKey);
+  }
+  if (isPersistableEndpointKey(key)) scheduleEndpointCachePersist();
+}
+
+function runEndpointRefresh(key, task) {
+  const active = endpointRefreshJobs.get(key);
+  if (active) return active;
+  const job = Promise.resolve().then(task).finally(() => {
+    if (endpointRefreshJobs.get(key) === job) endpointRefreshJobs.delete(key);
+  });
+  endpointRefreshJobs.set(key, job);
+  return job;
+}
+
+loadEndpointCache();
+process.once("beforeExit", persistEndpointCacheNow);
+process.on("exit", persistEndpointCacheNow);
 // NBA Stats LeagueDashPlayerShotLocations: oyuncu bazında gerçek FGM/FGA/FG% bölge dökümü.
 const shotZoneCache = new Map();
 const shotZoneCacheTtl = 6 * 60 * 60 * 1000;
@@ -904,56 +1150,180 @@ app.get("/api/shot-zones", async (req, res) => {
   }
 });
 
+async function fetchScoreboardResult(scoreDate, cacheKey) {
+  const data = await espn(`/scoreboard${scoreDate ? `?dates=${encodeURIComponent(scoreDate)}&limit=100` : ""}`);
+  const events = (data.events || []).map(event => {
+    const competition = event.competitions?.[0];
+    const competitors = competition?.competitors || [];
+    const home = competitors.find(team => team.homeAway === "home") || competitors[0];
+    const away = competitors.find(team => team.homeAway === "away") || competitors[1];
+    return {
+      id: event.id, name: event.name, date: event.date,
+      status: event.status?.type?.description || "Scheduled",
+      state: event.status?.type?.state || "pre",
+      clock: event.status?.displayClock || "", period: event.status?.period || 0,
+      venue: competition?.venue?.fullName || "",
+      home: home ? { name: home.team?.displayName, abbr: home.team?.abbreviation, logo: home.team?.logo, score: home.score || "0" } : null,
+      away: away ? { name: away.team?.displayName, abbr: away.team?.abbreviation, logo: away.team?.logo, score: away.score || "0" } : null
+    };
+  });
+  const result = { events, source: "ESPN", date: data.day?.date || null, updatedAt: new Date().toISOString() };
+  writeEndpointCache(cacheKey, result);
+  return result;
+}
+
 app.get("/api/scores", async (req, res) => {
   const scoreDate = req.query.date || new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const cacheKey = `scores:${scoreDate}`;
-  const cached = readEndpointCache(cacheKey, 30 * 1000);
-  if (cached) return res.json(cached);
+  const fresh = req.query.refresh === "1" ? null : readEndpointCache(cacheKey, 60 * 1000);
+  res.setHeader("Cache-Control", "public, max-age=20, stale-while-revalidate=120");
+  if (fresh) return res.json(fresh);
+
+  const staleEntry = endpointCache.get(cacheKey);
+  const staleAge = staleEntry ? Date.now() - Number(staleEntry.at || 0) : Infinity;
+  const fetchLatest = () => fetchScoreboardResult(scoreDate, cacheKey);
+
+  if (req.query.refresh !== "1" && staleEntry && staleAge < 6 * 60 * 60 * 1000) {
+    runEndpointRefresh(cacheKey, fetchLatest).catch(error => console.warn("Scoreboard background refresh:", error.message));
+    return res.json(staleEntry.data);
+  }
+
   try {
-    const data = await espn(`/scoreboard${req.query.date ? `?dates=${encodeURIComponent(req.query.date)}` : ""}`);
-    const events = (data.events || []).map(e => {
-      const c = e.competitions?.[0];
-      const competitors = c?.competitors || [];
-      const home = competitors.find(t => t.homeAway === "home") || competitors[0];
-      const away = competitors.find(t => t.homeAway === "away") || competitors[1];
-      return {
-        id: e.id, name: e.name, date: e.date,
-        status: e.status?.type?.description || "Scheduled",
-        state: e.status?.type?.state || "pre",
-        clock: e.status?.displayClock || "", period: e.status?.period || 0,
-        venue: c?.venue?.fullName || "",
-        home: home ? { name:home.team?.displayName, abbr:home.team?.abbreviation, logo:home.team?.logo, score:home.score || "0" } : null,
-        away: away ? { name:away.team?.displayName, abbr:away.team?.abbreviation, logo:away.team?.logo, score:away.score || "0" } : null
-      };
-    });
-    const result = { events, source: "ESPN", date: data.day?.date || null };
-    writeEndpointCache(cacheKey, result);
+    const result = await runEndpointRefresh(cacheKey, fetchLatest);
     res.json(result);
-  } catch (e) {
-    res.status(502).json({ error: "Maç verileri şu anda alınamıyor.", details: e.message });
+  } catch (error) {
+    if (staleEntry) return res.json(staleEntry.data);
+    res.status(502).json({ error: "Maç verileri şu anda alınamıyor.", details: error.message });
   }
 });
+function unwrapEspnGamePackage(payload) {
+  const candidates = [payload?.gamepackageJSON, payload?.content?.gamepackageJSON, payload?.content?.gamepackage, payload?.gamepackage, payload?.data?.gamepackageJSON, payload];
+  for (let candidate of candidates) {
+    if (typeof candidate === "string") {
+      try { candidate = JSON.parse(candidate); } catch { continue; }
+    }
+    if (candidate && typeof candidate === "object" && (candidate.header || candidate.boxscore || candidate.leaders || candidate.game)) return candidate;
+  }
+  return payload || {};
+}
+
+async function fetchGameSummaryResult(eventId) {
+  let primary = null;
+  let primaryError = null;
+  let fallbackError = null;
+  try { primary = await espn(`/summary?event=${encodeURIComponent(eventId)}`); }
+  catch (error) { primaryError = error; }
+
+  const primaryState = primary?.header?.competitions?.[0]?.status?.type?.state;
+  const hasPlayerBox = value => Array.isArray(value?.boxscore?.players) && value.boxscore.players.length > 0;
+  const hasTeamBox = value => Array.isArray(value?.boxscore?.teams) && value.boxscore.teams.length > 0;
+
+  if (!primary || (!hasPlayerBox(primary) && primaryState !== "pre")) {
+    try {
+      const response = await fetch(`https://cdn.espn.com/core/nba/game?xhr=1&gameId=${encodeURIComponent(eventId)}`, {
+        headers: { "User-Agent": "NBA-Arena/1.0", "Accept": "application/json" },
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!response.ok) throw new Error(`ESPN CDN ${response.status}`);
+      const fallback = unwrapEspnGamePackage(await response.json());
+      if (fallback && (hasPlayerBox(fallback) || hasTeamBox(fallback) || fallback.header || fallback.game?.header)) {
+        if (!primary) primary = fallback;
+        else {
+          const fallbackBox = fallback.boxscore || fallback.game?.boxscore || {};
+          const primaryBox = primary.boxscore || {};
+          primary = {
+            ...fallback, ...primary,
+            header: primary.header || fallback.header || fallback.game?.header || null,
+            boxscore: {
+              ...fallbackBox, ...primaryBox,
+              players: (primaryBox.players?.length ? primaryBox.players : fallbackBox.players) || [],
+              teams: (primaryBox.teams?.length ? primaryBox.teams : fallbackBox.teams) || []
+            },
+            leaders: primary.leaders?.length ? primary.leaders : fallback.leaders || [],
+            plays: primary.plays?.length ? primary.plays : fallback.plays || []
+          };
+        }
+      }
+    } catch (error) { fallbackError = error; }
+  }
+
+  if (!primary) {
+    const details = [primaryError?.message, fallbackError?.message].filter(Boolean).join(" | ");
+    throw new Error(details || "ESPN game summary unavailable");
+  }
+
+  const box = primary.boxscore || primary.game?.boxscore || {};
+  const asItems = value => Array.isArray(value) ? value : (Array.isArray(value?.items) ? value.items : []);
+  const header = primary.header || primary.game?.header || null;
+  const result = {
+    id: eventId, header,
+    boxscore: { ...box, teams: box.teams || [], players: box.players || [] },
+    leaders: primary.leaders || [],
+    commentary: asItems(primary.commentary).slice(-20),
+    plays: asItems(primary.plays).slice(-40),
+    article: primary.article || null,
+    broadcasts: primary.broadcasts || [],
+    predictor: primary.predictor || null,
+    source: hasPlayerBox({ boxscore: box }) ? "ESPN summary + box score" : (hasTeamBox({ boxscore: box }) ? "ESPN summary" : "ESPN summary · limited"),
+    available: {
+      header: !!header,
+      teamStats: Array.isArray(box.teams) && box.teams.length > 0,
+      playerStats: Array.isArray(box.players) && box.players.length > 0,
+      plays: asItems(primary.plays).length > 0,
+      leaders: (primary.leaders || []).length > 0
+    },
+    updatedAt: new Date().toISOString()
+  };
+  return result;
+}
+
+function gameSummaryFreshTtl(data) {
+  const state = data?.header?.competitions?.[0]?.status?.type?.state;
+  if (state === "post") return 6 * 60 * 60 * 1000;
+  if (state === "pre") return 5 * 60 * 1000;
+  if (state === "in") return 15 * 1000;
+  return 60 * 1000;
+}
+
+function gameSummaryStaleLimit(data) {
+  const state = data?.header?.competitions?.[0]?.status?.type?.state;
+  if (state === "post") return 7 * 24 * 60 * 60 * 1000;
+  if (state === "pre") return 24 * 60 * 60 * 1000;
+  if (state === "in") return 3 * 60 * 1000;
+  return 6 * 60 * 60 * 1000;
+}
 
 app.get("/api/games/:id", async (req, res) => {
+  const eventId = String(req.params.id || "").trim();
+  if (!/^\d{5,20}$/.test(eventId)) return res.status(400).json({ error: "Gecersiz mac kimligi." });
+  const cacheKey = `game-summary:${eventId}`;
+  const entry = endpointCache.get(cacheKey);
+  const age = entry ? Date.now() - Number(entry.at || 0) : Infinity;
+  const force = req.query.refresh === "1";
+  res.setHeader("Cache-Control", "public, max-age=10, stale-while-revalidate=60");
+
+  if (!force && entry && age < gameSummaryFreshTtl(entry.data)) return res.json(entry.data);
+  if (!force && entry && age < gameSummaryStaleLimit(entry.data)) {
+    runEndpointRefresh(cacheKey, async () => {
+      const result = await fetchGameSummaryResult(eventId);
+      writeEndpointCache(cacheKey, result);
+      return result;
+    }).catch(error => console.warn(`Game summary background refresh (${eventId}):`, error.message));
+    return res.json(entry.data);
+  }
+
   try {
-    const data = await espn(`/summary?event=${encodeURIComponent(req.params.id)}`);
-    const box = data.boxscore || {};
-    const leaders = data.leaders || [];
-    res.json({
-      id: req.params.id,
-      header: data.header || null,
-      boxscore: box,
-      leaders,
-      commentary: data.commentary?.items || [],
-      plays: data.plays?.items || [],
-      article: data.article || null,
-      source: "ESPN"
+    const result = await runEndpointRefresh(cacheKey, async () => {
+      const latest = await fetchGameSummaryResult(eventId);
+      writeEndpointCache(cacheKey, latest);
+      return latest;
     });
-  } catch (e) {
-    res.status(502).json({ error: "Maç detayı şu anda alınamıyor.", details: e.message });
+    res.json(result);
+  } catch (error) {
+    if (entry) return res.json(entry.data);
+    res.status(502).json({ error: "Mac detayi su anda alinamiyor.", details: error.message });
   }
 });
-
 app.get("/api/news", async (req, res) => {
   const cached = readEndpointCache("news", 5 * 60 * 1000);
   if (cached) return res.json(cached);

@@ -1,17 +1,20 @@
 <!DOCTYPE html>
 <html lang="tr">
 <head>
+  <link rel="preconnect" href="https://site.api.espn.com">
+  <link rel="preconnect" href="https://site.web.api.espn.com">
+  <link rel="preconnect" href="https://a.espncdn.com" crossorigin>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#090b10"><title>NBA Arena — The Game Never Stops</title>
   <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/styles.css?v=20261211-teamlead-top">
+  <link rel="stylesheet" href="/styles.css?v=20261211-performance-v5">
 </head>
 <body>
 <div class="app-shell">
   <aside class="sidebar" id="sidebar">
     <a class="brand" href="#" data-page="home"><span class="brand-mark">N</span><span>NBA<span class="brand-accent">ARENA</span><small>THE GAME NEVER STOPS</small></span></a>
-    <section class="project-dossier" aria-label="Proje künyesi">
+        <section class="project-dossier" aria-label="Proje künyesi">
       <div class="project-dossier-head">
         <span class="project-dossier-icon">▣</span>
         <div><small>PROJE KÜNYESİ</small><b>NBA ARENA</b></div>
@@ -21,10 +24,20 @@
       <div class="project-dossier-members-title">EKİP LİDERİ</div>
       <div class="project-dossier-member">
         <span class="project-dossier-avatar">DD</span>
-        <div><b>Derin Dinçer</b><small>Anadolu Üniversitesi</small></div>
+        <div><b>İlhan Derin Dinçer</b><small>Anadolu Üniversitesi</small></div>
       </div>
       <div class="project-dossier-department"><span>BÖLÜM</span><b>Arka-Yüz Yazılım Geliştirme</b></div>
-      <div class="project-dossier-live"><span class="project-dossier-live-dot"></span> Canlı site bağlantısı yayın sonrası eklenecek</div>
+      <div class="project-dossier-live"><span class="project-dossier-live-dot"></span> Canlı yayın: <a href="https://nba-arena.onrender.com" target="_blank" rel="noopener noreferrer">nba-arena.onrender.com ↗</a></div>
+      <details class="project-dossier-details">
+        <summary><span>PROJEYİ TANI</span><b>Teknik yapı ve nasıl yapıldı? <i>＋</i></b></summary>
+        <div class="project-dossier-detail-body">
+          <div class="dossier-detail-block"><strong>YAZILIM DİLLERİ</strong><p><b>HTML5</b> sayfa yapısını, <b>CSS3</b> koyu temalı ve mobil uyumlu tasarımı, <b>JavaScript</b> etkileşimleri ve veri gösterimini oluşturur. <b>Node.js</b> sunucu tarafında JavaScript çalıştırır.</p></div>
+          <div class="dossier-detail-block"><strong>ARKA YÜZ VE VERİTABANI</strong><p><b>Express.js</b> API uç noktalarını ve HTTP isteklerini yönetir. <b>SQLite (sql.js)</b> kullanıcı ve favori kayıtlarını saklar. <b>bcryptjs</b> parolaları hash'ler; <b>JWT</b> oturum doğrulamasında kullanılır.</p></div>
+          <div class="dossier-detail-block"><strong>KULLANILAN VERİ SERVİSLERİ</strong><p><b>ESPN Site API</b> takım kadroları, maçlar, haberler ve puan durumu için kullanılır. <b>ESPN Web API</b> oyuncu sezon istatistiklerini sağlar. <b>ESPN Core API</b> sözleşme/maaş verilerinde kullanılır. <b>NBA Stats API</b> şut bölgeleri analizinin kaynağıdır.</p></div>
+          <div class="dossier-detail-block"><strong>NASIL ÇALIŞIYOR?</strong><p>Tarayıcı JavaScript'i sunucudaki <code>/api</code> adreslerine istek gönderir. Express, harici spor servislerinden veriyi alır, ortak bir biçime dönüştürür ve önbellekler. Arayüz bu JSON yanıtlarını kart, tablo ve grafiklerde gösterir. Kadro verileri kademeli, oyuncu istatistikleri ise gruplar hâlinde yüklenir.</p></div>
+          <div class="dossier-detail-block"><strong>YAYINLAMA</strong><p>Kaynak kod <b>GitHub</b> deposunda tutulur; uygulama <b>Render</b> üzerinde yayınlanır.</p></div>
+        </div>
+      </details>
     </section>
 
     <div class="side-label">MENÜ</div>
@@ -56,5 +69,5 @@
 </div>
 <div class="toast" id="toast"></div>
 <div class="modal-backdrop" id="authModal"><div class="modal"><button class="modal-close" id="authClose">×</button><div class="eyebrow">NBA ARENA ÜYELİK</div><h2 id="authTitle">OYUNA <em>KATIL.</em></h2><div class="auth-tabs"><button class="selected" data-auth-mode="login">GİRİŞ YAP</button><button data-auth-mode="register">KAYIT OL</button></div><form id="authForm"><label id="nameWrap" class="hidden">Ad Soyad<input name="name" placeholder="Adın Soyadın"></label><label>E-posta<input name="email" type="email" placeholder="ornek@mail.com" required></label><label>Şifre<input name="password" type="password" minlength="6" placeholder="En az 6 karakter" required></label><button class="btn-primary full" type="submit" id="authSubmit">GİRİŞ YAP <span>→</span></button><p class="form-note" id="authMessage">Favorilerini kaydetmek için hesabına giriş yap.</p></form></div></div>
-<script src="/app.js?v=20261211-project-dossier"></script>
+<script src="/app.js?v=20261211-performance-v5"></script>
 </body></html>

@@ -13,7 +13,7 @@ const apiInflight=new Map();
 const statsRequested=new Set();
 const salaryRequested=new Set();
 let statsQueueTimer=null;
-function apiTtl(path){if(path.startsWith("/players/stats-status")||path.startsWith("/players/salary-status")||path.includes("refresh="))return 0;if(path==="/players"||path.startsWith("/players?"))return 0;if(path==="/teams")return 24*60*60*1000;if(path.startsWith("/scores"))return 30*1000;if(path==="/standings")return 5*60*1000;if(path==="/news")return 5*60*1000;if(path.startsWith("/shot-zones"))return 6*60*60*1000;if(path.includes("/development"))return 24*60*60*1000;return 0}
+function apiTtl(path){if(path.startsWith("/players/stats-status")||path.startsWith("/players/salary-status")||path.includes("refresh="))return 0;if(path==="/players"||path.startsWith("/players?"))return 0;if(path==="/teams")return 24*60*60*1000;if(path.startsWith("/scores"))return 60*1000;if(path==="/standings")return 2*60*1000;if(path==="/news")return 3*60*1000;if(path.startsWith("/shot-zones"))return 6*60*60*1000;if(path.includes("/development"))return 24*60*60*1000;return 0}
 function invalidateApiCache(prefix){for(const key of apiMemoryCache.keys())if(key.endsWith(":"+prefix)||key.includes(":"+prefix+"?"))apiMemoryCache.delete(key)}
 async function api(path,opts={}){const method=(opts.method||"GET").toUpperCase(),useCache=method==="GET"&&!opts.noCache&&!path.startsWith("/favorites")&&apiTtl(path)>0,key=method+":"+path,ttl=apiTtl(path);if(useCache){const hit=apiMemoryCache.get(key);if(hit&&Date.now()-hit.at<ttl)return hit.data;if(apiInflight.has(key))return apiInflight.get(key)}const fetchOpts={...opts};delete fetchOpts.noCache;const request=(async()=>{const r=await fetch(API+path,{...fetchOpts,headers:{"Content-Type":"application/json",...(state.token?{Authorization:`Bearer ${state.token}`}:{}) ,...(opts.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"Bir hata oluştu.");if(useCache)apiMemoryCache.set(key,{data:d,at:Date.now()});return d})();if(useCache)apiInflight.set(key,request);try{return await request}finally{if(useCache)apiInflight.delete(key)}}
 function applyPlayersPayload(payload,saveLocal=true){if(!payload||!Array.isArray(payload.players))return;state.players=payload.players;state.playersMeta=payload;if(saveLocal)saveLocalPlayerSnapshot(payload)}
@@ -26,12 +26,13 @@ function redrawAfterRosterSync(){
  }else{renderPage().catch(error=>console.warn("Sayfa roster yenilemesi:",error.message))}
 }
 async function watchRosterUpdates(){
- if(rosterPollActive)return;rosterPollActive=true;
+ if(rosterPollActive)return;rosterPollActive=true;let partialRosterShown=false;
  try{
   for(let i=0;i<120;i++){
    const status=await api("/players/roster-status",{noCache:true});
    const meta=$("#playersMeta");
-   if(meta&&state.page==="players"&&status.running)meta.textContent=`NBA kadroları hazırlanıyor: ${status.done}/${status.total} takım tamamlandı · ${status.successful} takım yanıt verdi. Bu sırada kayıtlı oyuncular gösteriliyor.`;
+   if(meta&&state.page==="players"&&status.running)meta.textContent=`NBA kadroları hazırlanıyor: ${status.done}/${status.total} takım tamamlandı · ${status.successful} takım yanıt verdi.`;
+   if(status.hasRoster&&!partialRosterShown){const partial=await api("/players",{noCache:true});if(partial.source==="ESPN"&&partial.players?.length>100){applyPlayersPayload(partial,true);redrawAfterRosterSync();partialRosterShown=true}}
    if(status.ready){
     if(status.hasRoster){const payload=await api("/players",{noCache:true});if(payload.source==="ESPN"&&payload.players?.length>100){applyPlayersPayload(payload,true);redrawAfterRosterSync()}}
     else if(meta&&state.page==="players")meta.textContent=`NBA kadroları alınamadı: ${status.error||"ESPN erişimi başarısız."} Daha sonra KADROYU YENİLE ile tekrar deneyebilirsin.`;
@@ -54,30 +55,86 @@ function toast(msg){const el=$("#toast");el.textContent=msg;el.classList.add("sh
 const pageTitles={home:"GENEL BAKIŞ",scores:"MAÇ MERKEZİ",teams:"TAKIMLAR",players:"OYUNCULAR",standings:"PUAN DURUMU",compare:"OYUNCU KARŞILAŞTIRMA",favorites:"FAVORİLER",favoritePlayers:"FAVORİ OYUNCULAR",news:"NBA HABERLERİ",gm:"GM LAB",simulation:"MAÇ SİMÜLATÖRÜ",budget:"MAAŞ & KADRO",shotzone:"SHOT ZONE ANALYZER",development:"PLAYER DEVELOPMENT"};
 function go(page){state.page=page;document.querySelectorAll(".nav-link").forEach(a=>a.classList.toggle("active",a.dataset.page===page));$("#pageName").textContent=pageTitles[page]||"NBA ARENA";$("#sidebar").classList.remove("open");renderPage()}
 function header(title,desc,extra=""){return `<div class="page-heading"><div><div class="eyebrow">NBA ARENA / ${title}</div><h1>${title}</h1><p>${desc}</p></div>${extra}</div>`}
-function teamScore(t){if(!t)return "";return `<div class="team-row"><img loading="lazy" decoding="async" src="${esc(t.logo||logo(t.abbr))}" onerror="this.style.visibility='hidden'"><b>${esc(t.name)}</b><strong>${esc(t.score)}</strong></div>`}
+function teamScore(t){if(!t)return "";return `<div class="team-row"><img loading="lazy" decoding="async" width="28" height="28" src="${esc(t.logo||logo(t.abbr))}" onerror="this.style.visibility='hidden'"><b>${esc(t.name)}</b><strong>${esc(t.score)}</strong></div>`}
 function scoreCard(g){const live=g.state==="in";const date=new Date(g.date);return `<article class="score-card score-click" data-game="${esc(g.id)}"><div class="score-top"><span>${live?'<b class="status-live">● CANLI</b>':esc((g.status||"").toUpperCase())}</span><span>${live?(g.clock||"")+(g.period?` · ${g.period}. ÇEYREK`:""):date.toLocaleString("tr-TR",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"})}</span></div>${teamScore(g.away)}<div class="score-divider"></div>${teamScore(g.home)}<div class="score-foot"><span>${esc(g.venue||"NBA")}</span><span>${g.state==="post"?"MAÇ SONU":g.state==="in"?"DEVAM EDİYOR":"DETAYLAR →"}</span></div></article>`}
-async function loadScores(date=""){try{const d=await api("/scores"+(date?`?date=${date.replaceAll("-","")}`:""));return d.events||[]}catch(e){toast(e.message);return []}}
+const SCORE_LOCAL_CACHE_PREFIX = "nba_arena_score_snapshot_v1:";
+const scoreRefreshInFlight = new Set();
+function scoreSnapshotKey(date){return SCORE_LOCAL_CACHE_PREFIX + (date || "today")}
+function readScoreSnapshot(key){
+ try {
+  const saved = JSON.parse(localStorage.getItem(key) || "null");
+  if (!saved || !Array.isArray(saved.events) || Date.now() - Number(saved.savedAt || 0) > 24 * 60 * 60 * 1000) return null;
+  return saved;
+ } catch { return null; }
+}
+function saveScoreSnapshot(key, payload){
+ if (!payload || !Array.isArray(payload.events)) return;
+ try { localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), events: payload.events, date: payload.date || null })); }
+ catch (error) { console.warn("Score snapshot could not be saved:", error.message); }
+}
+function refreshScoreSnapshot(route, key, dateKey){
+ if (scoreRefreshInFlight.has(key)) return;
+ scoreRefreshInFlight.add(key);
+ api(route, { noCache: true }).then(payload => {
+  if (!Array.isArray(payload.events)) return;
+  saveScoreSnapshot(key, payload);
+  const dateInput = $("#scoreDate");
+  const selectedDate = dateInput?.value ? dateInput.value.replaceAll("-", "") : "";
+  if (state.page === "scores" && $("#allScores") && (!selectedDate || selectedDate === dateKey)) {
+   $("#allScores").innerHTML = payload.events.length ? payload.events.map(scoreCard).join("") : `<div class="empty-card">Seçilen tarihte maç bulunamadı.</div>`;
+  }
+  if (state.page === "home" && $("#homeScores")) {
+   $("#homeScores").innerHTML = payload.events.length ? payload.events.slice(0, 3).map(scoreCard).join("") : `<div class="empty-card">Bugün için maç verisi bulunamadı.</div>`;
+  }
+ }).catch(error => console.warn("Scoreboard refresh skipped:", error.message)).finally(() => scoreRefreshInFlight.delete(key));
+}
+async function loadScores(date=""){
+ const dateKey = (date || new Date().toISOString().slice(0, 10)).replaceAll("-", "");
+ const route = `/scores?date=${encodeURIComponent(dateKey)}`;
+ const key = scoreSnapshotKey(dateKey);
+ const snapshot = readScoreSnapshot(key);
+ if (snapshot) {
+  if (Date.now() - Number(snapshot.savedAt || 0) > 15000) refreshScoreSnapshot(route, key, dateKey);
+  return snapshot.events;
+ }
+ try {
+  const payload = await api(route);
+  saveScoreSnapshot(key, payload);
+  return payload.events || [];
+ } catch (error) {
+  if (snapshot) return snapshot.events;
+  toast(error.message);
+  return [];
+ }
+}
 function statText(v){return v===null||v===undefined||v===""||!Number.isFinite(Number(v))?"—":Number(v).toFixed(1)}
 function rosterMetaText(){const m=state.playersMeta;if(!m)return "Oyuncu kadrosu yükleniyor...";if(m.source==="ESPN")return `${m.total||m.count} oyuncu · ESPN takım kadroları · ${m.teamsLoaded||0}/${m.totalTeams||30} takım · ${m.updatedAt?new Date(m.updatedAt).toLocaleString("tr-TR"):""}`;return "ESPN kadrosu alınamadı; yedek örnek liste gösteriliyor."}
 function isFavorite(type,id){return state.favorites.some(f=>f.type===type&&String(f.id)===String(id))}
 function favoriteButton(type,id,name,label="☆ Favorile"){const saved=isFavorite(type,id);return `<button class="fav-btn ${saved?"is-favorite":""}" data-fav="${esc(type)}" data-id="${esc(id)}" data-name="${esc(name)}">${saved?"✓ Favorilerde · KALDIR":label}</button>`}
 async function refreshFavorites(){if(!state.token){state.favorites=[];return []}try{const d=await api("/favorites");state.favorites=d.favorites||[];return state.favorites}catch(e){return state.favorites}}
 function playerCard(p){return `<article class="player-card" data-player="${esc(p.id)}"><span class="player-number">${esc(p.number??"—")}</span><div class="player-position">${esc(p.position||"NBA PLAYER").toUpperCase()}</div><h3>${esc(p.name)}</h3><div class="player-team">${esc(p.team)}</div><div class="mini-stats"><div><b>${statText(p.ppg)}</b><small>SAYI</small></div><div><b>${statText(p.rpg)}</b><small>RİBAUND</small></div><div><b>${statText(p.apg)}</b><small>ASİST</small></div></div>${favoriteButton("player",p.id,p.name)}</article>`}
-function homeMarkup(){return `<section class="hero"><div class="hero-copy"><div class="eyebrow"><span class="eyebrow-line"></span> BASKETBOLUN MERKEZİ</div><h1>THE GAME<br><em>NEVER</em> STOPS.</h1><p>NBA dünyasındaki her şey tek sahada. Maçlar, yıldızlar, istatistikler ve çok daha fazlası.</p><div class="hero-actions"><button class="btn-primary" data-go="scores">MAÇLARI KEŞFET <span>→</span></button><button class="btn-ghost" data-go="teams">TAKIMLARI GÖR</button></div></div><div class="hero-art"><div class="hero-ring ring-one"></div><div class="hero-ring ring-two"></div><div class="hero-ball">🏀</div><div class="hero-stamp">BUILT<br>FOR THE<br><b>GAME</b></div><div class="hero-number">01</div></div><div class="hero-watermark">NBA</div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">SAHADAN HABERLER</div><h2>BUGÜNÜN <em>MAÇLARI</em></h2></div><button class="text-link" data-go="scores">TÜM MAÇLAR →</button></div><div id="homeScores" class="score-grid"><div class="loading-card">Maç programı yükleniyor <span class="loader"></span></div></div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">NBA EVRENİ</div><h2>OYUNUN <em>YILDIZLARI</em></h2></div><button class="text-link" data-go="players">TÜM OYUNCULAR →</button></div><div id="featuredPlayers" class="player-grid"></div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">SON GELİŞMELER</div><h2>NBA <em>HABERLERİ</em></h2></div><button class="text-link" data-go="news">HABER MERKEZİ →</button></div><div id="homeNews" class="news-grid"></div></section><footer class="footer"><span>© 2026 NBA ARENA</span><span>MADE FOR THE LOVE OF THE GAME <b>●</b></span></footer>`}
+function homeMarkup(){return `<section class="hero"><div class="hero-copy"><div class="eyebrow"><span class="eyebrow-line"></span> BASKETBOLUN MERKEZİ</div><h1>THE GAME<br><em>NEVER</em> STOPS.</h1><p>NBA dünyasındaki her şey tek sahada. Maçlar, yıldızlar, istatistikler ve çok daha fazlası.</p><div class="hero-actions"><button class="btn-primary" data-go="scores">MAÇLARI KEŞFET <span>→</span></button><button class="btn-ghost" data-go="teams">TAKIMLARI GÖR</button></div></div><div class="hero-art"><div class="hero-ring ring-one"></div><div class="hero-ring ring-two"></div><div class="hero-ball">🏀</div><div class="hero-stamp">BUILT<br>FOR THE<br><b>GAME</b></div><div class="hero-number">01</div></div><div class="hero-watermark">NBA</div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">SAHADAN HABERLER</div><h2>BUGÜNÜN <em>MAÇLARI</em></h2></div><button class="text-link" data-go="scores">TÜM MAÇLAR →</button></div><div id="homeScores" class="score-grid"><div class="loading-card">Maç programı yükleniyor <span class="loader"></span></div></div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">NBA EVRENİ · SON 7 GÜN</div><h2>OYUNUN <em>YILDIZLARI</em></h2></div><button class="text-link" data-go="players">TÜM OYUNCULAR →</button></div><p id="weeklyLeadersMeta" class="weekly-leaders-meta">SON 7 GÜN · TAMAMLANAN MAÇLAR</p><div id="featuredPlayers" class="player-grid weekly-leaders-grid"></div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">SON GELİŞMELER</div><h2>NBA <em>HABERLERİ</em></h2></div><button class="text-link" data-go="news">HABER MERKEZİ →</button></div><div id="homeNews" class="news-grid"></div></section><footer class="footer"><span>© 2026 NBA ARENA</span><span>MADE FOR THE LOVE OF THE GAME <b>●</b></span></footer>`}
 async function renderHome(){
- // Ana ekranı oyuncu kadrosunun 30 takımdan çekilmesini bekletmeden göster.
- const [games,n]=await Promise.all([loadScores(),api("/news").catch(()=>({articles:[]}))]);
- if(state.page!=="home")return;
- $("#homeScores").innerHTML=games.length?games.slice(0,3).map(scoreCard).join(""):`<div class="empty-card">Bugün için maç verisi bulunamadı.</div>`;
- $("#homeNews").innerHTML=(n.articles||[]).slice(0,3).map(newsCard).join("")||`<div class="empty-card">Haber verisi alınamadı.</div>`;
- const paintFeatured=()=>{const featured=(state.players||[]).slice(0,4);$("#featuredPlayers").innerHTML=featured.length?featured.map(playerCard).join(""):`<div class="loading-card">Öne çıkan oyuncular arka planda yükleniyor <span class="loader"></span></div>`;scheduleVisiblePlayerStats(featured)};
- paintFeatured();
- // Oyuncu listesi arka planda bir kez çekilir; ana sayfanın açılmasını bloke etmez.
- api("/players",{noCache:true}).then(p=>{if(p.source==="ESPN"&&p.players?.length>100)applyPlayersPayload(p,true);else if(!state.players.length)applyPlayersPayload(p,false);if(p.rosterLoading)watchRosterUpdates();if(state.page==="home")paintFeatured()}).catch(error=>{if(state.page==="home"&&!state.players.length)$("#featuredPlayers").innerHTML=`<div class="empty-card">Oyuncular şu anda yüklenemedi. Oyuncular menüsünden tekrar deneyebilirsin.</div>`;console.warn("Oyuncu ön yüklemesi:",error.message)});
+ const paintWeekly=(payload)=>{
+  const host=$("#featuredPlayers"),meta=$("#weeklyLeadersMeta");if(!host)return;
+  const leaders=payload?.leaders||[];
+  if(!leaders.length){host.innerHTML=`<div class="empty-card">${esc(payload?.warning||"Son 7 günde tamamlanan maçlar için haftalık oyuncu istatistiği bulunamadı.")}</div>`;if(meta)meta.textContent="SON 7 GÜN · TAMAMLANAN MAÇLAR";return}
+  if(meta)meta.textContent=`SON 7 GÜN · ${payload.range?.from||""} – ${payload.range?.to||""} · MAÇ BAŞINA SAYI ORTALAMASI`;
+  host.innerHTML=leaders.slice(0,5).map((p,index)=>`<article class="weekly-leader-card" data-player="${esc(p.id)}"><div class="weekly-leader-rank">${String(index+1).padStart(2,"0")}</div><div class="weekly-leader-photo"><img loading="lazy" decoding="async" src="${esc(p.headshot||logo(p.teamAbbr))}" alt="${esc(p.name)}" onerror="this.onerror=null;this.src='${logo(p.teamAbbr)}'"></div><div class="weekly-leader-body"><div class="weekly-leader-label">${index===0?"HAFTANIN SKOR LİDERİ":"HAFTALIK LİDERLİK SIRALAMASI"}</div><h3>${esc(p.name)}</h3><div class="weekly-leader-team"><img loading="lazy" decoding="async" src="${logo(p.teamAbbr)}" alt=""><span>${esc(p.team||p.teamAbbr||"NBA")}</span><i>${esc(p.position||"NBA")}</i></div><div class="weekly-leader-score"><b>${Number(p.ppg).toFixed(1)}</b><span>SAYI / MAÇ</span></div><div class="weekly-leader-foot"><span>${Number(p.games)||0} MAÇ</span><span>${Number(p.points)||0} TOPLAM SAYI</span><b>OYUNCUYU İNCELE ↗</b></div></div></article>`).join("");
+ };
+ const featured=$("#featuredPlayers");
+ if(featured&&!featured.children.length)featured.innerHTML=`<div class="loading-card">Haftanın sayı liderleri yükleniyor <span class="loader"></span></div>`;
+ // Visible home content is no longer held back by ESPN requests.
+ loadScores().then(games=>{if(state.page==="home"){const host=$("#homeScores");if(host)host.innerHTML=games.length?games.slice(0,3).map(scoreCard).join(""):`<div class="empty-card">Bugün için maç verisi bulunamadı.</div>`}}).catch(error=>console.warn("Ana sayfa maçları:",error.message));
+ api("/news").then(n=>{if(state.page==="home"){const host=$("#homeNews");if(host)host.innerHTML=(n.articles||[]).slice(0,3).map(newsCard).join("")||`<div class="empty-card">Haber verisi alınamadı.</div>`}}).catch(error=>console.warn("Ana sayfa haberleri:",error.message));
+ api("/players/weekly-leaders",{noCache:true}).then(p=>{if(state.page==="home")paintWeekly(p)}).catch(error=>{if(state.page==="home"){const host=$("#featuredPlayers");if(host)host.innerHTML=`<div class="empty-card">Haftalık sayı liderleri şu anda alınamıyor. Biraz sonra tekrar deneyebilirsin.</div>`}console.warn("Haftalık skor liderleri:",error.message)});
+ // Cached/local players stay visible immediately; fresh rosters continue loading in the background.
+ if(state.players.length&&featured)featured.innerHTML=`<div class="loading-card">Haftanın skor liderleri hesaplanıyor <span class="loader"></span></div>`;
+ api("/players",{noCache:true}).then(p=>{if(p.source==="ESPN"&&p.players?.length>100)applyPlayersPayload(p,true);else if(!state.players.length)applyPlayersPayload(p,false);if(p.rosterLoading)watchRosterUpdates()}).catch(error=>console.warn("Oyuncu ön yüklemesi:",error.message));
 }
 function drawTeams(){const q=$("#teamSearch").value.toLowerCase(),c=$("#conference").value;const list=state.teams.filter(t=>(t.name+" "+t.abbr).toLowerCase().includes(q)&&(!c||t.conference===c));$("#teamGrid").innerHTML=list.map(t=>`<article class="team-card" data-team="${esc(t.abbr)}"><img class="team-logo" loading="lazy" decoding="async" src="${logo(t.abbr)}" onerror="this.style.opacity='.15'"><h3>${esc(t.name)}</h3><p>${t.conference.toUpperCase()} CONFERENCE</p>${favoriteButton("team",t.abbr,t.name,"☆ FAVORİYE EKLE")}<span class="detail-hint">TAKIMI İNCELE →</span></article>`).join("")}
-function drawPlayers(reset=false,queueStats=true){if(reset)state.playerLimit=48;const q=( $("#playerSearch")?.value||"").trim().toLocaleLowerCase("tr-TR");const filtered=state.players.filter(p=>(p.name+" "+p.team+" "+p.teamAbbr+" "+p.position).toLocaleLowerCase("tr-TR").includes(q));const visible=filtered.slice(0,state.playerLimit);const grid=$("#playerGrid");if(!grid)return;grid.innerHTML=visible.map(playerCard).join("")||`<div class="empty-card">Oyuncu bulunamadı.</div>`;if(filtered.length>visible.length){grid.insertAdjacentHTML("beforeend",`<div class="players-load-more-wrap"><button class="btn-ghost" id="loadMorePlayers">DAHA FAZLA OYUNCU GÖSTER · ${filtered.length-visible.length} KALDI</button></div>`);$("#loadMorePlayers").onclick=()=>{state.playerLimit+=48;drawPlayers(false)}}if(queueStats)scheduleVisiblePlayerStats(visible.slice(0,8))}
-function scheduleVisiblePlayerStats(players){const ids=players.filter(p=>p.espnId&&(p.ppg==null||p.rpg==null||p.apg==null)&&!statsRequested.has(String(p.id))).map(p=>String(p.id)).slice(0,8);if(!ids.length)return;clearTimeout(statsQueueTimer);statsQueueTimer=setTimeout(async()=>{ids.forEach(id=>statsRequested.add(id));try{await api("/players/stats/queue",{method:"POST",noCache:true,body:JSON.stringify({ids})});watchPlayerStats()}catch(e){ids.forEach(id=>statsRequested.delete(id))}},250)}
+function drawPlayers(reset=false,queueStats=true){if(reset)state.playerLimit=48;const q=( $("#playerSearch")?.value||"").trim().toLocaleLowerCase("tr-TR");const filtered=state.players.filter(p=>(p.name+" "+p.team+" "+p.teamAbbr+" "+p.position).toLocaleLowerCase("tr-TR").includes(q));const visible=filtered.slice(0,state.playerLimit);const grid=$("#playerGrid");if(!grid)return;grid.innerHTML=visible.map(playerCard).join("")||`<div class="empty-card">Oyuncu bulunamadı.</div>`;if(filtered.length>visible.length){grid.insertAdjacentHTML("beforeend",`<div class="players-load-more-wrap"><button class="btn-ghost" id="loadMorePlayers">DAHA FAZLA OYUNCU GÖSTER · ${filtered.length-visible.length} KALDI</button></div>`);$("#loadMorePlayers").onclick=()=>{state.playerLimit+=48;drawPlayers(false)}}if(queueStats)scheduleVisiblePlayerStats(visible)}
+function scheduleVisiblePlayerStats(players){const ids=players.filter(p=>p.espnId&&(p.ppg==null||p.rpg==null||p.apg==null)&&!statsRequested.has(String(p.id))).map(p=>String(p.id)).slice(0,12);if(!ids.length)return;clearTimeout(statsQueueTimer);statsQueueTimer=setTimeout(async()=>{ids.forEach(id=>statsRequested.add(id));try{await api("/players/stats/queue",{method:"POST",noCache:true,body:JSON.stringify({ids})});watchPlayerStats()}catch(e){ids.forEach(id=>statsRequested.delete(id))}},250)}
 function metric(label,val){return `<div class="compare-metric"><span>${label}</span><b>${val}</b></div>`}
 
 // Maaşlar ESPN Core Contracts API'den gelen 2026-27 sezonluk ABD doları tutarlarıdır.
@@ -91,7 +148,52 @@ async function queueRosterSalaries(ids,force=false,button=null){const list=(ids|
 function saveGM(){localStorage.setItem("nba_gm_roster",JSON.stringify(state.gmRoster));localStorage.setItem("nba_gm_assignments",JSON.stringify(state.gmAssignments));localStorage.setItem("nba_gm_manual_salaries",JSON.stringify(state.gmManualSalaries))}
 let statsPolling=false;
 function playersMetaText(){const m=state.playersMeta||{};const base=rosterMetaText();const count=m.statsCount||0;const total=m.total||m.count||state.players.length;return `${base} · 2026-27 sayı/ribaund/asist verisi: ${count}/${total}`}
-function watchPlayerStats(){if(statsPolling)return;statsPolling=true;let tries=0;const poll=async()=>{tries++;try{const status=await api("/players/stats-status",{noCache:true});const metaEl=$("#playersMeta");if(metaEl&&state.page==="players"&&status.running)metaEl.textContent=`Seçili oyuncuların istatistikleri yükleniyor: ${status.done}/${status.total} · ${status.available} oyuncuda veri hazır`;if(status.ready){const d=await api("/players",{noCache:true});if(d.source==="ESPN"&&d.players?.length>100)applyPlayersPayload(d,true);else if(!state.players.length)applyPlayersPayload(d,false);if(state.page==="players"&&$("#playerGrid")){if($("#playersMeta"))$("#playersMeta").textContent=playersMetaText();drawPlayers(false,false)}else if(state.page==="favoritePlayers"){drawFavoritePlayers()}else if(state.page==="gm"){gmPage()}else if(state.page==="budget"){budgetPage()}else if(state.page==="compare"){renderPage()}else if(state.page==="shotzone"){drawShotPlayers();drawShotPlayerDetail()}else if(state.page==="development"){drawDevelopmentPlayers();if(state.developmentData?.player){const selected=state.players.find(p=>String(p.id)===String(state.developmentSelectedId));if(selected){state.developmentData.player.currentStats={ppg:selected.ppg,rpg:selected.rpg,apg:selected.apg,gp:selected.gp,fgPct:selected.fgPct,threePct:selected.threePct,ftPct:selected.ftPct};const host=$("#developmentDetail");if(host)host.innerHTML=developmentDetailMarkup(state.developmentData.player,state.developmentData)}}}statsPolling=false;return}}catch(error){}if(tries<80&&state.page!="home")setTimeout(poll,3000);else statsPolling=false};poll()}
+function watchPlayerStats(){
+ if(statsPolling)return;
+ statsPolling=true;
+ let tries=0;
+ const poll=async()=>{
+  tries++;
+  try{
+   const status=await api("/players/stats-status",{noCache:true});
+   const metaEl=$("#playersMeta");
+   if(metaEl&&state.page==="players"&&status.running)metaEl.textContent=`İstatistikler yükleniyor: ${status.done}/${status.total} işlem · ${status.available} oyuncuda veri hazır`;
+   if(status.ready){
+    const d=await api("/players",{noCache:true});
+    if(d.source==="ESPN"&&d.players?.length>100)applyPlayersPayload(d,true);
+    else if(!state.players.length)applyPlayersPayload(d,false);
+    if(state.page==="players"&&$("#playerGrid")){
+     if($("#playersMeta"))$("#playersMeta").textContent=playersMetaText();
+     drawPlayers(false,false);
+    }else if(state.page==="favoritePlayers")drawFavoritePlayers();
+    else if(state.page==="gm")gmPage();
+    else if(state.page==="budget")budgetPage();
+    else if(state.page==="compare")renderPage();
+    else if(state.page==="shotzone"){drawShotPlayers();drawShotPlayerDetail()}
+    else if(state.page==="development"){
+     drawDevelopmentPlayers();
+     if(state.developmentData?.player){
+      const selected=state.players.find(p=>String(p.id)===String(state.developmentSelectedId));
+      if(selected){
+       state.developmentData.player.currentStats={ppg:selected.ppg,rpg:selected.rpg,apg:selected.apg,gp:selected.gp,fgPct:selected.fgPct,threePct:selected.threePct,ftPct:selected.ftPct};
+       const host=$("#developmentDetail");
+       if(host)host.innerHTML=developmentDetailMarkup(state.developmentData.player,state.developmentData);
+      }
+     }
+    }
+    statsPolling=false;
+    if(state.page==="players"){
+     const q=($("#playerSearch")?.value||"").trim().toLocaleLowerCase("tr-TR");
+     const visible=state.players.filter(p=>!q||(p.name+" "+p.team+" "+p.teamAbbr+" "+p.position).toLocaleLowerCase("tr-TR").includes(q)).slice(0,state.playerLimit);
+     scheduleVisiblePlayerStats(visible);
+    }
+    return;
+   }
+  }catch(error){console.warn("Oyuncu istatistik kontrolü:",error.message)}
+  if(tries<120)setTimeout(poll,2000);else statsPolling=false;
+ };
+ poll();
+}
 async function ensurePlayers(force=false,forceRefresh=false){
  if(!state.players.length||!state.playersMeta||force){
   const d=await api("/players"+(forceRefresh?"?refresh=1":""),{noCache:true});
@@ -167,7 +269,55 @@ async function renderPlayerComparePage(){
  draw();
 }
 
-function simulationPage(){const opts=state.teams.map(t=>`<option value="${t.abbr}">${esc(t.name)}</option>`).join("");content.innerHTML=header("MAÇ SİMÜLATÖRÜ","Takımları seç, güç dengelerini hesapla ve sanal maç oynat.")+`<div class="detail-panel"><div class="compare-selects"><label>EV SAHİBİ<select class="filter-select" id="simA">${opts}</select></label><label>DEPLASMAN<select class="filter-select" id="simB">${opts}</select></label></div><button class="btn-primary" id="runSim">MAÇI SİMÜLE ET ▶</button><div id="simResult" class="simulation-result"><p class="form-note">Simülasyonu başlatınca tahmini skor ve maç anlatımı burada görünecek.</p></div></div><p class="form-note">Sonuçlar örnek oyuncu puanlarından türetilen eğlence amaçlı rastgele simülasyondur; gerçek maç tahmini veya bahis önerisi değildir.</p>`;$('#simB').selectedIndex=1;$('#runSim').onclick=()=>{const a=state.teams.find(t=>t.abbr===$('#simA').value),b=state.teams.find(t=>t.abbr===$('#simB').value);if(!a||!b||a.abbr===b.abbr)return toast('İki farklı takım seç.');const rating=abbr=>{const ps=state.players.filter(p=>p.teamAbbr===abbr);const count=ps.length;const positionMix=new Set(ps.map(p=>p.position)).size;return 70+Math.min(8,count/2)+positionMix*0.6};const ra=rating(a.abbr),rb=rating(b.abbr);let sa=Math.round(90+(ra-rb)*.55+Math.random()*24),sb=Math.round(90+(rb-ra)*.55+Math.random()*24);if(sa===sb)sa+=2;const winner=sa>sb?a:b;$('#simResult').innerHTML=`<div class="simulation-score"><div><small>${esc(a.name)}</small><strong>${sa}</strong></div><b>FINAL</b><div><small>${esc(b.name)}</small><strong>${sb}</strong></div></div><h2>${esc(winner.name)} KAZANIYOR!</h2><p>Model puanı: ${ra.toFixed(1)} – ${rb.toFixed(1)} · Simülasyon varyansı uygulandı.</p><button class="btn-ghost" id="simAgain">TEKRAR OYNAT ↻</button>`;$('#simAgain').onclick=()=>$('#runSim').click()}}
+function simulationTeamMetrics(abbr){
+ const roster=state.players.filter(p=>p.teamAbbr===abbr);
+ const rated=roster.filter(p=>p.ppg!==null&&p.ppg!==undefined&&Number.isFinite(Number(p.ppg))).sort((a,b)=>Number(b.ppg)-Number(a.ppg));
+ const top=rated.slice(0,5);
+ const sum=key=>top.reduce((total,p)=>total+(Number.isFinite(Number(p[key]))?Number(p[key]):0),0);
+ const hasStats=top.length>0;
+ const points=sum("ppg"),rebounds=sum("rpg"),assists=sum("apg");
+ const rating=hasStats?(points*.55+assists*.55+rebounds*.12):60+Math.min(5,roster.length/8);
+ return {roster,rated,top,hasStats,points,rebounds,assists,rating,topPlayer:top[0]||null};
+}
+function simulationTeamPreview(team,side){
+ const host=$(side==="home"?"#simHomePreview":"#simAwayPreview");if(!host||!team)return;
+ const m=simulationTeamMetrics(team.abbr);
+ const leader=m.topPlayer?`${esc(m.topPlayer.name)} · ${statText(m.topPlayer.ppg)} SAYI`:`İstatistik verisi henüz yok`;
+ host.innerHTML=`<div class="sim-preview-top"><img loading="lazy" decoding="async" src="${logo(team.abbr)}" alt="" onerror="this.style.opacity='.25'"><div><small>${side==="home"?"EV SAHİBİ":"DEPLASMAN"}</small><b>${esc(team.name)}</b></div></div><div class="sim-preview-leader"><span>ÖNE ÇIKAN SKORER</span><b>${leader}</b></div><div class="sim-preview-stats"><div><b>${m.roster.length}</b><small>KADRO</small></div><div><b>${m.hasStats?m.points.toFixed(1):"—"}</b><small>İLK 5 SAYI TOPLAMI</small></div><div><b>${m.hasStats?m.assists.toFixed(1):"—"}</b><small>İLK 5 ASİST</small></div></div><div class="sim-data-note">${m.hasStats?`${m.top.length} oyuncunun sezon ortalamaları modele dahil edildi.`:"Oyuncu istatistikleri eksik; takım kadro büyüklüğüyle temel simülasyon yapılacak."}</div>`;
+}
+function simulationQuarterScores(total){
+ const weights=Array.from({length:4},()=>.85+Math.random()*.3),sum=weights.reduce((a,b)=>a+b,0);
+ const parts=weights.map((w,i)=>i===3?0:Math.round(total*w/sum));parts[3]=total-parts[0]-parts[1]-parts[2];return parts;
+}
+function simulationPage(){
+ const build=async()=>{
+  try{if(!state.teams.length){const teamsData=await api("/teams");state.teams=teamsData.teams||[]}if(!state.players.length)await ensurePlayers()}catch(error){console.warn("Simülatör veri hazırlığı:",error.message)}
+  if(state.page!=="simulation")return;
+  const opts=state.teams.map(t=>`<option value="${esc(t.abbr)}">${esc(t.name)}</option>`).join("");
+  content.innerHTML=header("MAÇ SİMÜLATÖRÜ","Takım kadrolarını ve oyuncu ortalamalarını kullanarak dört çeyreklik sanal NBA maçı oluştur.")+`<section class="sim-intro"><div><div class="eyebrow">NBA ARENA LAB</div><h2>SAHAYA ÇIK. <em>SONUCU GÖR.</em></h2><p>İki takım seç, oyun temposunu belirle ve kadro performanslarına dayalı bir maç simülasyonu çalıştır.</p></div><div class="sim-intro-mark">VS</div></section><div class="sim-workspace"><section class="detail-panel sim-controls"><div class="sim-panel-heading"><div><small>MAÇ AYARLARI</small><h2>KARŞILAŞMA</h2></div><span class="source-pill">SANAL MAÇ</span></div><div class="sim-select-grid"><label>EV SAHİBİ<select class="filter-select" id="simA">${opts}</select></label><label>DEPLASMAN<select class="filter-select" id="simB">${opts}</select></label></div><label class="sim-pace-label">OYUN TEMPOSU<select class="filter-select" id="simPace"><option value="normal">Normal tempo</option><option value="slow">Düşük tempo · Savunma ağırlıklı</option><option value="fast">Yüksek tempo · Hızlı hücum</option></select></label><div class="sim-preview-grid"><article class="sim-preview-card" id="simHomePreview"></article><article class="sim-preview-card" id="simAwayPreview"></article></div><button class="btn-primary sim-run-button" id="runSim">MAÇI SİMÜLE ET <span>▶</span></button><p class="form-note sim-disclaimer">Model, mevcut kadroda bulunan oyuncuların sezon ortalamalarını kullanır. Eksik istatistikler olduğunda kapsam sınırlı olabilir. Sonuçlar eğlence amaçlıdır; gerçek maç sonucu tahmini değildir.</p></section><section class="detail-panel sim-results-panel"><div class="sim-panel-heading"><div><small>COURTSIDE ENGINE</small><h2>MAÇ RAPORU</h2></div><span class="sim-live-indicator"><i></i> HAZIR</span></div><div id="simResult" class="simulation-result"><div class="sim-empty-state"><div class="sim-empty-ball">🏀</div><h3>MAÇ BAŞLAMAYA HAZIR</h3><p>Karşılaşmayı seçtikten sonra simülasyonu başlat. Skor, çeyrek sonuçları ve maçın öne çıkan oyuncusu burada gösterilecek.</p><div class="sim-empty-court"><span></span><span></span><span></span></div></div></div></section></div>`;
+  const selectA=$("#simA"),selectB=$("#simB");if(state.teams.length>1)selectB.selectedIndex=1;
+  const refreshPreviews=()=>{const a=state.teams.find(t=>t.abbr===selectA.value),b=state.teams.find(t=>t.abbr===selectB.value);simulationTeamPreview(a,"home");simulationTeamPreview(b,"away")};
+  selectA.onchange=refreshPreviews;selectB.onchange=refreshPreviews;refreshPreviews();
+  $("#runSim").onclick=()=>{
+   const a=state.teams.find(t=>t.abbr===selectA.value),b=state.teams.find(t=>t.abbr===selectB.value);
+   if(!a||!b||a.abbr===b.abbr)return toast("İki farklı takım seçmelisin.");
+   const ma=simulationTeamMetrics(a.abbr),mb=simulationTeamMetrics(b.abbr),pace=$("#simPace").value;
+   const paceFactor=pace==="fast"?1.07:pace==="slow"?.93:1;
+   const randomSwing=()=>((Math.random()+Math.random())-1)*13;
+   const expected=m=>m.hasStats?103+(m.points-95)*.42+(m.assists-24)*.12:100+Math.min(4,m.roster.length/10);
+   let scoreA=Math.round((expected(ma)+2.4+randomSwing())*paceFactor),scoreB=Math.round((expected(mb)+randomSwing())*paceFactor);
+   if(scoreA===scoreB){if(Math.random()>.5)scoreA+=2;else scoreB+=2}
+   const winner=scoreA>scoreB?a:b,winningStats=scoreA>scoreB?ma:mb,loser=scoreA>scoreB?b:a,margin=Math.abs(scoreA-scoreB);
+   const qa=simulationQuarterScores(scoreA),qb=simulationQuarterScores(scoreB);
+   const paceLabel=pace==="fast"?"Yüksek tempo":pace==="slow"?"Düşük tempo":"Normal tempo";
+   const mvp=winningStats.topPlayer;
+   const narrative=margin>=15?`${winner.name} maç boyunca üstünlüğünü koruyarak farklı bir galibiyet aldı.`:margin>=7?`${winner.name} kritik anlarda daha etkili olarak karşılaşmayı kazandı.`:`Yakın geçen mücadelede ${winner.name} son bölümde fark yarattı.`;
+   $("#simResult").innerHTML=`<div class="sim-final-banner"><div class="sim-final-team ${scoreA>scoreB?"winner":""}"><img src="${logo(a.abbr)}" alt=""><small>${esc(a.abbr)}</small><b>${scoreA}</b></div><div class="sim-final-center"><span>FINAL</span><b>VS</b><small>${paceLabel.toUpperCase()}</small></div><div class="sim-final-team ${scoreB>scoreA?"winner":""}"><img src="${logo(b.abbr)}" alt=""><small>${esc(b.abbr)}</small><b>${scoreB}</b></div></div><div class="sim-winner-strip"><span>GALİP</span><b>${esc(winner.name)}</b><small>${margin} sayı fark</small></div><div class="sim-quarter-wrap"><div class="sim-result-title">ÇEYREK SKORLARI</div><div class="sim-quarter-table"><div class="sim-quarter-row sim-quarter-head"><span>TAKIM</span><b>1Ç</b><b>2Ç</b><b>3Ç</b><b>4Ç</b><strong>TOP</strong></div><div class="sim-quarter-row"><span>${esc(a.abbr)}</span>${qa.map(v=>`<b>${v}</b>`).join("")}<strong>${scoreA}</strong></div><div class="sim-quarter-row"><span>${esc(b.abbr)}</span>${qb.map(v=>`<b>${v}</b>`).join("")}<strong>${scoreB}</strong></div></div></div><div class="sim-match-story"><div class="sim-result-title">MAÇIN HİKÂYESİ</div><p>${esc(narrative)} Seçilen tempo: <b>${paceLabel.toLowerCase()}</b>.</p>${mvp?`<div class="sim-mvp"><img loading="lazy" decoding="async" src="${esc(mvp.headshot||`https://a.espncdn.com/i/headshots/nba/players/full/${encodeURIComponent(mvp.espnId||"")}.png`)}" alt="" onerror="this.style.display='none'"><div><small>ÖNE ÇIKAN OYUNCU · SEZON ORTALAMASI</small><b>${esc(mvp.name)}</b><span>${statText(mvp.ppg)} sayı · ${statText(mvp.rpg)} ribaund · ${statText(mvp.apg)} asist</span></div></div>`:`<p class="form-note">Oyuncu istatistikleri henüz tamamlanmadığı için öne çıkan oyuncu belirlenemedi.</p>`}<div class="sim-model-note">Takım modeli: ${ma.hasStats?"ESPN sezon ortalamaları":"sınırlı kadro verisi"} / ${mb.hasStats?"ESPN sezon ortalamaları":"sınırlı kadro verisi"}. Rastgele maç varyansı her simülasyonda farklı skor üretebilir.</div></div><button class="btn-ghost sim-again" id="simAgain">YENİDEN SİMÜLE ET ↻</button>`;
+   $("#simAgain").onclick=()=>$("#runSim").click();
+  };
+ };
+ build();
+}
 function budgetPage(){
  const roster=state.gmRoster.map(id=>state.players.find(p=>p.id===id)).filter(Boolean);
  const known=roster.filter(p=>salaryOf(p)!==null);
@@ -337,7 +487,59 @@ async function renderPage(){
 function newsCard(a){const date=a.published?new Date(a.published).toLocaleDateString("tr-TR",{day:"numeric",month:"long",year:"numeric"}):"NBA";return `<article class="news-card">${a.image?`<img loading="lazy" decoding="async" src="${esc(a.image)}" alt="" onerror="this.style.display='none'">`:`<div class="news-placeholder">NBA</div>`}<div class="news-copy"><div class="eyebrow">NBA NEWS · ${esc(date)}</div><h3>${esc(a.headline)}</h3><p>${esc(a.description)}</p>${a.url?`<a href="${esc(a.url)}" target="_blank" rel="noopener noreferrer">HABERİ OKU ↗</a>`:`<span class="news-source">ESPN</span>`}</div></article>`}
 async function showPlayer(id){try{const d=await api(`/players/${encodeURIComponent(id)}`),p=d.player;content.innerHTML=`<button class="back-link" data-back="players">← OYUNCULARA DÖN</button><section class="profile-hero"><div class="profile-number">${p.number}</div><div><div class="eyebrow">${esc(p.position).toUpperCase()} · ${esc(p.team)}</div><h1>${esc(p.name)}</h1><p>NBA ARENA OYUNCU PROFİLİ</p>${favoriteButton("player",p.id,p.name,"☆ FAVORİLERE EKLE")}</div><img src="${esc(p.headshot||logo(p.teamAbbr))}" alt="" onerror="this.onerror=null;this.src='${logo(p.teamAbbr)}'"></section><div class="profile-stats"><div><b>${statText(p.ppg)}</b><span>SAYI / MAÇ</span></div><div><b>${statText(p.rpg)}</b><span>RİBAUND / MAÇ</span></div><div><b>${statText(p.apg)}</b><span>ASİST / MAÇ</span></div></div><div class="detail-panel"><h2>OYUNCU BİLGİLERİ</h2><div class="info-grid"><div><small>TAKIM</small><b>${esc(p.team)}</b></div><div><small>FORMA NUMARASI</small><b>#${p.number}</b></div><div><small>POZİSYON</small><b>${esc(p.position)}</b></div><div><small>BOY</small><b>${esc(p.height||"—")}</b></div><div><small>KİLO</small><b>${esc(p.weight||"—")}</b></div></div><p class="form-note">Sayı, ribaund ve asist ortalamaları ESPN'in 2026-27 sezon istatistiklerinden alınır. Sezonda henüz kaydı oluşmayan oyuncularda değerler boş gösterilir.</p></div>`}catch(e){toast(e.message);go("players")}}
 async function showTeam(abbr){try{const d=await api(`/teams/${encodeURIComponent(abbr)}`),t=d.team;content.innerHTML=`<button class="back-link" data-back="teams">← TAKIMLARA DÖN</button><section class="profile-hero team-profile"><img src="${logo(t.abbr)}" alt="${esc(t.name)}" onerror="this.style.display='none'"><div><div class="eyebrow">${t.conference.toUpperCase()} CONFERENCE</div><h1>${esc(t.name)}</h1><p>${t.abbr} · NBA TAKIM PROFİLİ</p>${favoriteButton("team",t.abbr,t.name,"☆ FAVORİLERE EKLE")}</div></section><div class="detail-panel"><h2>TAKIM KADROSU</h2><div class="roster-grid">${d.roster.length?d.roster.map(p=>`<article class="roster-card" data-player="${esc(p.id)}"><b>#${p.number} ${esc(p.name)}</b><span>${esc(p.position)}</span></article>`).join(""):`<p class="form-note">ESPN servisinden bu takım için oyuncu kadrosu alınamadı.</p>`}</div></div>`}catch(e){toast(e.message);go("teams")}}
-async function showGame(id){content.innerHTML=`<button class="back-link" data-back="scores">← MAÇ MERKEZİNE DÖN</button>${header("MAÇ DETAYI","Maç bilgileri ve ESPN maç özeti.")}<div class="loading-card">Maç detayları yükleniyor <span class="loader"></span></div>`;try{const d=await api(`/games/${encodeURIComponent(id)}`);const comp=d.header?.competitions?.[0]||d.header?.competitions?.[0];const competitors=comp?.competitors||[];const away=competitors.find(x=>x.homeAway==="away"),home=competitors.find(x=>x.homeAway==="home");const team=x=>x?`<div class="game-team"><img src="${esc(x.team?.logo||"")}" onerror="this.style.display='none'"><h2>${esc(x.team?.displayName||"Takım")}</h2><strong>${esc(x.score||"—")}</strong></div>`:"";const status=comp?.status?.type?.detail||d.header?.season?.name||"Maç";const leaders=(d.leaders||[]).map(group=>`<div class="detail-panel"><h2>${esc(group.name||"MAÇ LİDERLERİ")}</h2>${(group.leaders||[]).slice(0,3).map(l=>`<div class="leader-row"><b>${esc(l.athlete?.displayName||"Oyuncu")}</b><span>${esc(l.displayValue||"")}</span></div>`).join("")}</div>`).join("");content.innerHTML=`<button class="back-link" data-back="scores">← MAÇ MERKEZİNE DÖN</button><section class="game-detail"><div class="eyebrow">${esc(status)}</div><div class="game-scoreline">${team(away)}<div class="game-vs">VS</div>${team(home)}</div><p>${esc(comp?.venue?.fullName||"NBA")}</p></section>${leaders||`<div class="detail-panel"><h2>MAÇ ÖZETİ</h2><p class="form-note">Bu maç için ESPN tarafından ek istatistik özeti sunulmadı.</p></div>`}<div class="detail-panel"><h2>VERİ KAYNAĞI</h2><p class="form-note">Maç detayları ESPN spor veri servisinden alınır. Bazı maçlarda özet ve lider istatistikleri bulunmayabilir.</p></div>`}catch(e){content.innerHTML+=`<div class="empty-card">${esc(e.message)}</div>`}}
+async function showGame(id,refresh=false){
+ const back=`<button class="back-link" data-back="scores">← MAÇ MERKEZİNE DÖN</button>`;
+ content.innerHTML=back+header("MAÇ DETAYI","Skor, takım istatistikleri, oyuncu box score'u ve maç akışı.")+`<div class="loading-card">Maçın ayrıntılı box score verileri yükleniyor <span class="loader"></span></div>`;
+ try{
+  const d=await api(`/games/${encodeURIComponent(id)}${refresh?"?refresh=1":""}`,{noCache:true});
+  const comp=d.header?.competitions?.[0]||{};
+  const competitors=comp.competitors||[];
+  const away=competitors.find(x=>x.homeAway==="away")||competitors[1];
+  const home=competitors.find(x=>x.homeAway==="home")||competitors[0];
+  const teamName=x=>x?.team?.displayName||x?.team?.name||"Takım";
+  const statLabel=value=>({"fieldGoalPct":"ŞUT %","threePointPct":"3 SAYI %","freeThrowPct":"SERBEST ATIŞ %","rebounds":"RİBAUND","offensiveRebounds":"HÜCUM RİBAUNDU","defensiveRebounds":"SAVUNMA RİBAUNDU","assists":"ASİST","steals":"TOP ÇALMA","blocks":"BLOK","turnovers":"TOP KAYBI","fouls":"FAUL","points":"SAYI"}[String(value||"").replace(/[^a-zA-Z]/g,"")]||String(value||"").replace(/([a-z])([A-Z])/g,"$1 $2").toUpperCase());
+  const teamCard=x=>x?`<div class="game-team"><img loading="lazy" decoding="async" src="${esc(x.team?.logo||"")}" alt="" onerror="this.style.display='none'"><h2>${esc(teamName(x))}</h2><strong>${esc(x.score??"—")}</strong><div class="game-period-scores">${(x.linescores||[]).map((line,index)=>`<span>${index+1}Ç <b>${esc(line.displayValue??line.value??"—")}</b></span>`).join("")}</div></div>`:"<div class=\"game-team\"><h2>Takım bilgisi bekleniyor</h2></div>";
+  const allLines=[away,home].filter(Boolean).flatMap(x=>x.linescores||[]);
+  const periodCount=Math.max(0,...[away,home].filter(Boolean).map(x=>(x.linescores||[]).length));
+  const status=comp.status?.type?.detail||comp.status?.type?.description||d.header?.season?.name||"NBA karşılaşması";
+  const dateValue=comp.date||d.header?.competitions?.[0]?.date||null;
+  const dateText=dateValue?new Date(dateValue).toLocaleString("tr-TR",{weekday:"long",day:"numeric",month:"long",year:"numeric",hour:"2-digit",minute:"2-digit"}):"";
+  const venue=comp.venue?.fullName||comp.venue?.address?.city||"NBA";
+  const teamStats=d.boxscore?.teams||[];
+  const teamStatsMarkup=teamStats.length?`<section class="detail-panel game-section"><div class="game-section-head"><div><small>TEAM BOX SCORE</small><h2>TAKIM İSTATİSTİKLERİ</h2></div></div><div class="game-team-stats-grid">${teamStats.map(block=>{const stats=block.statistics||[];const selected=stats.filter(s=>/^(fieldGoalPct|threePointPct|freeThrowPct|rebounds|assists|turnovers|steals|blocks|offensiveRebounds|defensiveRebounds|points)$/i.test(String(s.name||s.abbreviation||"")));return `<article class="game-team-stat-card"><div class="game-team-stat-title"><b>${esc(block.team?.displayName||block.team?.name||"Takım")}</b><span>${esc(block.team?.abbreviation||"")}</span></div><div class="game-team-stat-items">${selected.map(s=>`<div><span>${esc(statLabel(s.name||s.abbreviation))}</span><b>${esc(s.displayValue??s.value??"—")}</b></div>`).join("")||`<p class="form-note">Takım istatistiği sağlanmadı.</p>`}</div></article>`}).join("")}</div></section>`:"";
+  const statColumns=["MIN","FG","3PT","FT","REB","AST","STL","BLK","TO","PTS","+/-"];
+  const findIndex=(names,header)=>names.findIndex(name=>String(name).trim().toUpperCase()===header);
+  const playerTables=(d.boxscore?.players||[]).map(block=>{
+   const groups=block.statistics||[];
+   const group=groups.find(g=>Array.isArray(g.athletes)&&g.athletes.length)||groups[0];
+   if(!group)return "";
+   const names=group.names||group.labels||group.keys||[];
+   const rows=group.athletes||group.players||[];
+   if(!rows.length)return "";
+   const indexes=statColumns.map(column=>findIndex(names,column));
+   const tableRows=rows.map(row=>{const athlete=row.athlete||row.player||row;const values=Array.isArray(row.stats)?row.stats:(Array.isArray(row.values)?row.values:[]);const playerName=athlete.displayName||athlete.fullName||athlete.name||"Oyuncu";const position=athlete.position?.abbreviation||"";return `<tr><td class="game-player-name"><b>${esc(playerName)}</b><small>${esc(position)}</small></td>${indexes.map((index,i)=>`<td>${index>=0?esc(values[index]??"—"):"—"}</td>`).join("")}</tr>`}).join("");
+   return `<section class="detail-panel game-section"><div class="game-section-head"><div><small>PLAYER BOX SCORE</small><h2>${esc(block.team?.displayName||block.team?.name||"TAKIM")}</h2></div><span class="source-pill">${esc(block.team?.abbreviation||"NBA")}</span></div><div class="game-table-scroll"><table class="game-player-table"><thead><tr><th>OYUNCU</th>${statColumns.map(column=>`<th>${column}</th>`).join("")}</tr></thead><tbody>${tableRows}</tbody></table></div></section>`;
+  }).join("");
+  const leaderGroups=(d.leaders||[]).filter(group=>(group.leaders||[]).length);
+  const leadersMarkup=leaderGroups.length?`<section class="detail-panel game-section"><div class="game-section-head"><div><small>GAME LEADERS</small><h2>MAÇIN LİDERLERİ</h2></div></div><div class="game-leaders-grid">${leaderGroups.map(group=>`<article class="game-leader-card"><span>${esc(group.displayName||group.name||"LİDER")}</span>${(group.leaders||[]).slice(0,2).map(leader=>`<div><b>${esc(leader.athlete?.displayName||leader.athlete?.fullName||"Oyuncu")}</b><strong>${esc(leader.displayValue??leader.value??"—")}</strong></div>`).join("")}</article>`).join("")}</div></section>`:"";
+  const playItems=(d.plays||[]).filter(play=>play.text||play.shortText||play.scoringPlay).slice(-10).reverse();
+  const playsMarkup=playItems.length?`<section class="detail-panel game-section"><div class="game-section-head"><div><small>PLAY BY PLAY</small><h2>MAÇ AKIŞI</h2></div></div><div class="game-play-feed">${playItems.map(play=>`<div class="game-play-row ${play.scoringPlay?"scoring":""}"><span>${esc(play.period?.number?`${play.period.number}. ÇEYREK`:"")}</span><b>${esc(play.clock?.displayValue||play.clock||"")}</b><p>${esc(play.text||play.shortText||"Maç aksiyonu")}</p>${play.scoreValue?`<strong>+${esc(play.scoreValue)}</strong>`:""}</div>`).join("")}</div></section>`:"";
+  const dateAndVenue=[dateText,venue,comp.attendance?`Seyirci: ${Number(comp.attendance).toLocaleString("tr-TR")}`:""].filter(Boolean).join(" · ");
+  const hasBox=!!(d.available?.playerStats||d.available?.teamStats||teamStats.length||playerTables);
+  let noStats="";
+  if(!hasBox){
+   const isPre=comp.status?.type?.state==="pre";
+   noStats=`<div class="empty-card">${isPre?"Karşılaşma henüz başlamadı. Oyuncu box score ve maç istatistikleri maç başladıktan sonra yayınlanacak.":"ESPN bu karşılaşma için şu anda ayrıntılı box score sağlamadı. Maç durumunu yenileyerek tekrar kontrol edebilirsin."}<button class="btn-ghost" id="retryGameDetails" style="margin-top:12px">VERİLERİ TEKRAR YÜKLE ↻</button></div>`;
+  }else if(!playerTables){
+   noStats=`<div class="empty-card">Takım özeti mevcut ancak ESPN oyuncu bazlı box score satırlarını bu maç için henüz yayınlamadı.<button class="btn-ghost" id="retryGameDetails" style="margin-top:12px">VERİLERİ TEKRAR YÜKLE ↻</button></div>`;
+  }
+  const periodSummary=periodCount?`<div class="game-period-summary"><b>ÇEYREK DAĞILIMI</b><span>1Ç–4Ç skorları takım kartlarında gösterilir.</span></div>`:"";
+  const gameHero=`<section class="game-detail game-detail-enhanced"><div class="eyebrow">${esc(status)}</div><div class="game-scoreline">${teamCard(away)}<div class="game-vs">VS</div>${teamCard(home)}</div><div class="game-meta-line">${esc(dateAndVenue)}</div>${periodSummary}</section>`;
+  const sourceMarkup=`<section class="detail-panel game-section game-source-note"><div class="game-section-head"><div><small>DATA SOURCE</small><h2>VERİ BİLGİSİ</h2></div><span class="source-pill">${esc(d.source||"ESPN")}</span></div><p class="form-note">Maç özeti ve box score ESPN servislerinden alınır. Canlı maçlarda istatistikler oyun devam ederken güncellenebilir; başlamamış maçlarda oyuncu istatistikleri bulunmaz.</p></section>`;
+  content.innerHTML=[back,gameHero,teamStatsMarkup,leadersMarkup,playerTables||noStats,playsMarkup,sourceMarkup].join("");
+  const retry=$("#retryGameDetails");if(retry)retry.onclick=()=>showGame(id,true);
+ }catch(error){content.innerHTML=`${back}${header("MAÇ DETAYI","Maç verisi yeniden denenebilir.")}<div class="empty-card">Maç bilgileri şu anda yüklenemedi: ${esc(error.message)}<br><button class="btn-primary" id="retryGameDetails" style="margin-top:14px">TEKRAR DENE ↻</button></div>`;const retry=$("#retryGameDetails");if(retry)retry.onclick=()=>showGame(id,true)}
+}
 function openAuth(){if(state.user){if(confirm("Oturumu kapatmak istiyor musun?")){state.token=null;state.user=null;state.favorites=[];localStorage.removeItem("nba_token");updateUser();go(state.page)}return}$("#authModal").classList.add("open")}
 function updateUser(){const el=$("#userMini");el.innerHTML=state.user?`<div class="avatar">${esc(state.user.name[0].toUpperCase())}</div><div><b>${esc(state.user.name)}</b><small>NBA ARENA ÜYESİ</small></div><button class="icon-btn" id="authOpen" title="Çıkış yap">↗</button>`:`<div class="avatar">G</div><div><b>Misafir</b><small>Hesabına giriş yap</small></div><button class="icon-btn" id="authOpen">↗</button>`;$("#authOpen").onclick=openAuth;$("#topAuth").textContent=state.user?"Çıkış Yap ↗":"Giriş Yap ↗"}
 function setAuthMode(mode){state.authMode=mode;document.querySelectorAll("[data-auth-mode]").forEach(b=>b.classList.toggle("selected",b.dataset.authMode===mode));$("#nameWrap").classList.toggle("hidden",mode==="login");$("#authTitle").innerHTML=mode==="login"?'OYUNA <em>GERİ DÖN.</em>':'OYUNA <em>KATIL.</em>';$("#authSubmit").innerHTML=(mode==="login"?"GİRİŞ YAP":"HESAP OLUŞTUR")+' <span>→</span>'}
