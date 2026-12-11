@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090b10"><title>NBA Arena — The Game Never Stops</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css?v=20261210-fav2">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="#" data-page="home"><span class="brand-mark">N</span><span>NBA<span class="brand-accent">ARENA</span><small>THE GAME NEVER STOPS</small></span></a>
+    <div class="side-label">MENÜ</div>
+    <nav class="nav">
+      <a class="nav-link active" href="#" data-page="home"><span>⌂</span> Genel Bakış</a>
+      <a class="nav-link" href="#" data-page="scores"><span>◉</span> Maç Merkezi <i class="live-dot"></i></a>
+      <a class="nav-link" href="#" data-page="teams"><span>▦</span> Takımlar</a>
+      <a class="nav-link" href="#" data-page="players"><span>♟</span> Oyuncular</a>
+      <a class="nav-link" href="#" data-page="favoritePlayers"><span>★</span> Favori Oyuncular</a>
+      <a class="nav-link" href="#" data-page="standings"><span>☷</span> Puan Durumu</a>
+      <a class="nav-link" href="#" data-page="compare"><span>⇄</span> Karşılaştır</a>
+      <a class="nav-link" href="#" data-page="news"><span>▤</span> NBA Haberleri</a>
+      <a class="nav-link" href="#" data-page="gm"><span>♜</span> GM Lab</a>
+      <a class="nav-link" href="#" data-page="trade"><span>⇄</span> Takas Masası</a>
+      <a class="nav-link" href="#" data-page="simulation"><span>▶</span> Maç Simülatörü</a>
+      <a class="nav-link" href="#" data-page="budget"><span>＄</span> Maaş & Kadro</a>
+      <a class="nav-link" href="#" data-page="shotzone"><span>◎</span> Shot Zone</a>
+      <a class="nav-link" href="#" data-page="favorites"><span>☆</span> Favoriler</a>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="season-card"><div class="season-icon">🏆</div><div><b>2026–27 SEZONU</b><small>Her pozisyon önemli.</small></div></div>
+      <div class="user-mini" id="userMini"><div class="avatar">G</div><div><b>Misafir</b><small>Hesabına giriş yap</small></div><button class="icon-btn" id="authOpen" aria-label="Giriş yap">↗</button></div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar"><button class="mobile-menu icon-btn" id="menuToggle">☰</button><div class="breadcrumb">NBA ARENA <span>/</span> <b id="pageName">GENEL BAKIŞ</b></div><div class="top-actions"><div class="season-pill"><span class="green-dot"></span> 2026–27 SEZONU</div><button class="top-login" id="topAuth">Giriş Yap <span>↗</span></button></div></header>
+    <div class="content" id="content"></div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<div class="modal-backdrop" id="authModal"><div class="modal"><button class="modal-close" id="authClose">×</button><div class="eyebrow">NBA ARENA ÜYELİK</div><h2 id="authTitle">OYUNA <em>KATIL.</em></h2><div class="auth-tabs"><button class="selected" data-auth-mode="login">GİRİŞ YAP</button><button data-auth-mode="register">KAYIT OL</button></div><form id="authForm"><label id="nameWrap" class="hidden">Ad Soyad<input name="name" placeholder="Adın Soyadın"></label><label>E-posta<input name="email" type="email" placeholder="ornek@mail.com" required></label><label>Şifre<input name="password" type="password" minlength="6" placeholder="En az 6 karakter" required></label><button class="btn-primary full" type="submit" id="authSubmit">GİRİŞ YAP <span>→</span></button><p class="form-note" id="authMessage">Favorilerini kaydetmek için hesabına giriş yap.</p></form></div></div>
+<script src="/app.js?v=20261210-fav2"></script>
+</body></html>

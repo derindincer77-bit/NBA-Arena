@@ -1,0 +1,511 @@
+===== PACKAGE.JSON =====
+{
+  "name": "nba-arena",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NBA Arena - full-stack NBA dashboard",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "sql.js": "^1.17.0"
+  }
+}
+
+===== SERVER DB.JS =====
+
+const initSqlJs = require("sql.js");
+const fs = require("fs");
+const path = require("path");
+
+const dataDir = path.join(__dirname, "..", "data");
+const dbPath = path.join(dataDir, "nba-arena.sqlite");
+
+if (!fs.existsSync(dataDir)) {
+  fs.mkdirSync(dataDir, { recursive: true });
+}
+
+module.exports = (async () => {
+  const SQL = await initSqlJs();
+
+  const db = fs.existsSync(dbPath)
+    ? new SQL.Database(fs.readFileSync(dbPath))
+    : new SQL.Database();
+
+  db.run("PRAGMA foreign_keys = ON");
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS favorites (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      item_type TEXT NOT NULL CHECK(item_type IN ('team','player')),
+      item_id TEXT NOT NULL,
+      item_name TEXT NOT NULL,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, item_type, item_id),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+  `);
+
+  function save() {
+    fs.writeFileSync(dbPath, Buffer.from(db.export()));
+  }
+
+  save();
+
+  return {
+    prepare(sql) {
+      return {
+        run(...params) {
+          db.run(sql, params);
+          const result = db.exec(
+            "SELECT last_insert_rowid() AS id"
+          );
+          save();
+
+          return {
+            lastInsertRowid: result[0]?.values[0][0]
+          };
+        },
+
+        get(...params) {
+          const stmt = db.prepare(sql);
+          stmt.bind(params);
+
+          let result;
+          if (stmt.step()) {
+            result = stmt.getAsObject();
+          }
+
+          stmt.free();
+          return result;
+        },
+
+        all(...params) {
+          const stmt = db.prepare(sql);
+          stmt.bind(params);
+
+          const results = [];
+
+          while (stmt.step()) {
+            results.push(stmt.getAsObject());
+          }
+
+          stmt.free();
+          return results;
+        }
+      };
+    }
+  };
+})();
+
+
+===== SERVER INDEX.JS =====
+
+require("dotenv").config();
+
+const express = require("express");
+const cors = require("cors");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const path = require("path");
+const dbPromise = require("./db");
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || "local-dev-secret-change-me";
+const ESPN = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba";
+
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "..", "public")));
+
+const teams = [
+  ["ATL","Atlanta Hawks","Eastern"],["BOS","Boston Celtics","Eastern"],["BKN","Brooklyn Nets","Eastern"],
+  ["CHA","Charlotte Hornets","Eastern"],["CHI","Chicago Bulls","Eastern"],["CLE","Cleveland Cavaliers","Eastern"],
+  ["DET","Detroit Pistons","Eastern"],["IND","Indiana Pacers","Eastern"],["MIA","Miami Heat","Eastern"],
+  ["MIL","Milwaukee Bucks","Eastern"],["NYK","New York Knicks","Eastern"],["ORL","Orlando Magic","Eastern"],
+  ["PHI","Philadelphia 76ers","Eastern"],["TOR","Toronto Raptors","Eastern"],["WAS","Washington Wizards","Eastern"],
+  ["DAL","Dallas Mavericks","Western"],["DEN","Denver Nuggets","Western"],["GSW","Golden State Warriors","Western"],
+  ["HOU","Houston Rockets","Western"],["LAC","LA Clippers","Western"],["LAL","Los Angeles Lakers","Western"],
+  ["MEM","Memphis Grizzlies","Western"],["MIN","Minnesota Timberwolves","Western"],["NOP","New Orleans Pelicans","Western"],
+  ["OKC","Oklahoma City Thunder","Western"],["PHX","Phoenix Suns","Western"],["POR","Portland Trail Blazers","Western"],
+  ["SAC","Sacramento Kings","Western"],["SAS","San Antonio Spurs","Western"],["UTA","Utah Jazz","Western"]
+].map(([abbr, name, conference]) => ({ abbr, name, conference }));
+
+const players = [
+  {id:"lebron-james",name:"LeBron James",team:"Los Angeles Lakers",position:"Forward",number:23,ppg:22.0,rpg:5.8,apg:7.8},
+  {id:"stephen-curry",name:"Stephen Curry",team:"Golden State Warriors",position:"Guard",number:30,ppg:23.4,rpg:4.5,apg:6.1},
+  {id:"nikola-jokic",name:"Nikola Jokic",team:"Denver Nuggets",position:"Center",number:15,ppg:29.6,rpg:12.7,apg:10.2},
+  {id:"giannis-antetokounmpo",name:"Giannis Antetokounmpo",team:"Milwaukee Bucks",position:"Forward",number:34,ppg:30.4,rpg:11.9,apg:6.5},
+  {id:"luka-doncic",name:"Luka Doncic",team:"Los Angeles Lakers",position:"Guard",number:77,ppg:28.2,rpg:8.1,apg:7.9},
+  {id:"jayson-tatum",name:"Jayson Tatum",team:"Boston Celtics",position:"Forward",number:0,ppg:26.8,rpg:8.7,apg:5.5},
+  {id:"shai-gilgeous-alexander",name:"Shai Gilgeous-Alexander",team:"Oklahoma City Thunder",position:"Guard",number:2,ppg:32.7,rpg:5.0,apg:6.4},
+  {id:"victor-wembanyama",name:"Victor Wembanyama",team:"San Antonio Spurs",position:"Center",number:1,ppg:24.3,rpg:11.0,apg:3.8}
+];
+
+async function espn(pathname) {
+  const response = await fetch(`${ESPN}${pathname}`, {
+    headers: { "User-Agent": "NBA-Arena/1.0" }
+  });
+
+  if (!response.ok) {
+    throw new Error(`Sports data provider returned ${response.status}`);
+  }
+
+  return response.json();
+}
+
+function auth(req, res, next) {
+  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+
+  if (!token) {
+    return res.status(401).json({ error: "Giriş yapmalısın." });
+  }
+
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ error: "Oturum süresi dolmuş. Tekrar giriş yap." });
+  }
+}
+
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true, service: "NBA Arena API" });
+});
+
+app.get("/api/teams", (req, res) => {
+  res.json({ teams });
+});
+
+app.get("/api/players", (req, res) => {
+  const q = (req.query.q || "").toLowerCase();
+
+  res.json({
+    players: players.filter(p =>
+      `${p.name} ${p.team}`.toLowerCase().includes(q)
+    )
+  });
+});
+
+app.get("/api/scores", async (req, res) => {
+  try {
+    const data = await espn(
+      `/scoreboard${req.query.date ? `?dates=${encodeURIComponent(req.query.date)}` : ""}`
+    );
+
+    const events = (data.events || []).map(e => {
+      const c = e.competitions?.[0];
+      const competitors = c?.competitors || [];
+      const home = competitors.find(t => t.homeAway === "home") || competitors[0];
+      const away = competitors.find(t => t.homeAway === "away") || competitors[1];
+
+      return {
+        id: e.id,
+        name: e.name,
+        date: e.date,
+        status: e.status?.type?.description || "Scheduled",
+        state: e.status?.type?.state || "pre",
+        clock: e.status?.displayClock || "",
+        period: e.status?.period || 0,
+        venue: c?.venue?.fullName || "",
+        home: home ? {
+          name: home.team?.displayName,
+          abbr: home.team?.abbreviation,
+          logo: home.team?.logo,
+          score: home.score || "0"
+        } : null,
+        away: away ? {
+          name: away.team?.displayName,
+          abbr: away.team?.abbreviation,
+          logo: away.team?.logo,
+          score: away.score || "0"
+        } : null
+      };
+    });
+
+    res.json({ events, source: "ESPN", date: data.day?.date || null });
+  } catch (e) {
+    res.status(502).json({
+      error: "Maç verileri şu anda alınamıyor.",
+      details: e.message
+    });
+  }
+});
+
+app.get("/api/standings", async (req, res) => {
+  try {
+    const data = await espn("/standings");
+    const entries = [];
+
+    function walk(node) {
+      if (!node || typeof node !== "object") return;
+
+      if (Array.isArray(node)) {
+        return node.forEach(walk);
+      }
+
+      if (node.team && node.stats) {
+        const stat = {};
+
+        node.stats.forEach(s => {
+          stat[s.name] = s.displayValue || s.value;
+        });
+
+        entries.push({
+          id: node.team.id,
+          name: node.team.displayName,
+          abbr: node.team.abbreviation,
+          logo: node.team.logos?.[0]?.href,
+          wins: stat.wins || "—",
+          losses: stat.losses || "—",
+          winPct: stat.winPercent || "—",
+          streak: stat.streak || "—"
+        });
+      }
+
+      Object.values(node).forEach(v => {
+        if (v && typeof v === "object") walk(v);
+      });
+    }
+
+    walk(data);
+
+    const unique = [...new Map(entries.map(x => [x.id, x])).values()];
+
+    res.json({ standings: unique, source: "ESPN" });
+  } catch (e) {
+    res.status(502).json({
+      error: "Sıralama verileri şu anda alınamıyor.",
+      details: e.message
+    });
+  }
+});
+
+app.post("/api/register", async (req, res) => {
+  const { name, email, password } = req.body || {};
+
+  if (!name || !email || !password || password.length < 6) {
+    return res.status(400).json({
+      error: "Ad, e-posta ve en az 6 karakterli şifre gerekli."
+    });
+  }
+
+  try {
+    const db = await dbPromise;
+    const hash = await bcrypt.hash(password, 10);
+
+    const info = db.prepare(
+      "INSERT INTO users(name,email,password_hash) VALUES(?,?,?)"
+    ).run(name.trim(), email.trim().toLowerCase(), hash);
+
+    const user = {
+      id: info.lastInsertRowid,
+      name: name.trim(),
+      email: email.trim().toLowerCase()
+    };
+
+    const token = jwt.sign(user, JWT_SECRET, { expiresIn: "7d" });
+
+    res.json({ token, user });
+  } catch (e) {
+    res.status(409).json({
+      error: "Bu e-posta adresi zaten kayıtlı olabilir."
+    });
+  }
+});
+
+app.post("/api/login", async (req, res) => {
+  const { email, password } = req.body || {};
+
+  try {
+    const db = await dbPromise;
+
+    const user = db.prepare(
+      "SELECT * FROM users WHERE email=?"
+    ).get((email || "").trim().toLowerCase());
+
+    if (!user || !(await bcrypt.compare(password || "", user.password_hash))) {
+      return res.status(401).json({ error: "E-posta veya şifre hatalı." });
+    }
+
+    const safe = {
+      id: user.id,
+      name: user.name,
+      email: user.email
+    };
+
+    res.json({
+      token: jwt.sign(safe, JWT_SECRET, { expiresIn: "7d" }),
+      user: safe
+    });
+  } catch (e) {
+    res.status(500).json({ error: "Giriş sırasında bir hata oluştu." });
+  }
+});
+
+app.get("/api/me", auth, (req, res) => {
+  res.json({ user: req.user });
+});
+
+app.get("/api/favorites", auth, async (req, res) => {
+  try {
+    const db = await dbPromise;
+
+    res.json({
+      favorites: db.prepare(
+        "SELECT item_type as type,item_id as id,item_name as name FROM favorites WHERE user_id=? ORDER BY created_at DESC"
+      ).all(req.user.id)
+    });
+  } catch (e) {
+    res.status(500).json({ error: "Favoriler alınamadı." });
+  }
+});
+
+app.post("/api/favorites", auth, async (req, res) => {
+  const { type, id, name } = req.body || {};
+
+  if (!["team", "player"].includes(type) || !id || !name) {
+    return res.status(400).json({ error: "Geçersiz favori." });
+  }
+
+  try {
+    const db = await dbPromise;
+
+    db.prepare(
+      "INSERT INTO favorites(user_id,item_type,item_id,item_name) VALUES(?,?,?,?)"
+    ).run(req.user.id, type, String(id), String(name));
+
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(409).json({ error: "Bu kayıt zaten favorilerinde." });
+  }
+});
+
+app.delete("/api/favorites/:type/:id", auth, async (req, res) => {
+  try {
+    const db = await dbPromise;
+
+    db.prepare(
+      "DELETE FROM favorites WHERE user_id=? AND item_type=? AND item_id=?"
+    ).run(req.user.id, req.params.type, req.params.id);
+
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: "Favori silinemedi." });
+  }
+});
+
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "..", "public", "index.html"));
+});
+
+app.listen(PORT, () => {
+  console.log(`NBA Arena running at http://localhost:${PORT}`);
+});
+
+
+
+===== PUBLIC INDEX.HTML =====
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090b10"><title>NBA Arena — The Game Never Stops</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="#" data-page="home"><span class="brand-mark">N</span><span>NBA<span class="brand-accent">ARENA</span><small>THE GAME NEVER STOPS</small></span></a>
+    <div class="side-label">MENÜ</div>
+    <nav class="nav">
+      <a class="nav-link active" href="#" data-page="home"><span>⌂</span> Genel Bakış</a>
+      <a class="nav-link" href="#" data-page="scores"><span>◉</span> Maç Merkezi <i class="live-dot"></i></a>
+      <a class="nav-link" href="#" data-page="teams"><span>▦</span> Takımlar</a>
+      <a class="nav-link" href="#" data-page="players"><span>♟</span> Oyuncular</a>
+      <a class="nav-link" href="#" data-page="standings"><span>☷</span> Puan Durumu</a>
+      <a class="nav-link" href="#" data-page="compare"><span>⇄</span> Karşılaştır</a>
+      <a class="nav-link" href="#" data-page="favorites"><span>☆</span> Favoriler</a>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="season-card"><div class="season-icon">🏆</div><div><b>2026–27 SEZONU</b><small>Her pozisyon önemli.</small></div></div>
+      <div class="user-mini" id="userMini"><div class="avatar">G</div><div><b>Misafir</b><small>Hesabına giriş yap</small></div><button class="icon-btn" id="authOpen" aria-label="Giriş yap">↗</button></div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar"><button class="mobile-menu icon-btn" id="menuToggle">☰</button><div class="breadcrumb">NBA ARENA <span>/</span> <b id="pageName">GENEL BAKIŞ</b></div><div class="top-actions"><div class="season-pill"><span class="green-dot"></span> 2026–27 SEZONU</div><button class="top-login" id="topAuth">Giriş Yap <span>↗</span></button></div></header>
+    <div class="content" id="content">
+      <section class="hero">
+        <div class="hero-copy"><div class="eyebrow"><span class="eyebrow-line"></span> BASKETBOLUN MERKEZİ</div><h1>THE GAME<br><em>NEVER</em> STOPS.</h1><p>NBA dünyasındaki her şey tek sahada. Maçlar, yıldızlar, istatistikler ve çok daha fazlası.</p><div class="hero-actions"><button class="btn-primary" data-go="scores">MAÇLARI KEŞFET <span>→</span></button><button class="btn-ghost" data-go="teams">TAKIMLARI GÖR</button></div></div>
+        <div class="hero-art"><div class="hero-ring ring-one"></div><div class="hero-ring ring-two"></div><div class="hero-ball">🏀</div><div class="hero-stamp">BUILT<br>FOR THE<br><b>GAME</b></div><div class="hero-number">01</div></div>
+        <div class="hero-watermark">NBA</div>
+      </section>
+      <section class="section-block"><div class="section-head"><div><div class="eyebrow">SAHADAN HABERLER</div><h2>BUGÜNÜN <em>MAÇLARI</em></h2></div><button class="text-link" data-go="scores">TÜM MAÇLAR <span>→</span></button></div><div id="homeScores" class="score-grid"><div class="loading-card">Maç programı yükleniyor<span class="loader"></span></div></div></section>
+      <section class="section-block"><div class="section-head"><div><div class="eyebrow">NBA EVRENİ</div><h2>OYUNUN <em>YILDIZLARI</em></h2></div><button class="text-link" data-go="players">TÜM OYUNCULAR <span>→</span></button></div><div id="featuredPlayers" class="player-grid"></div></section>
+      <footer class="footer"><span>© 2026 NBA ARENA</span><span>MADE FOR THE LOVE OF THE GAME <b>●</b></span></footer>
+    </div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<div class="modal-backdrop" id="authModal"><div class="modal"><button class="modal-close" id="authClose">×</button><div class="eyebrow">NBA ARENA ÜYELİK</div><h2 id="authTitle">OYUNA <em>KATIL.</em></h2><div class="auth-tabs"><button class="selected" data-auth-mode="login">GİRİŞ YAP</button><button data-auth-mode="register">KAYIT OL</button></div><form id="authForm"><label id="nameWrap" class="hidden">Ad Soyad<input name="name" placeholder="Adın Soyadın"></label><label>E-posta<input name="email" type="email" placeholder="ornek@mail.com" required></label><label>Şifre<input name="password" type="password" minlength="6" placeholder="En az 6 karakter" required></label><button class="btn-primary full" type="submit" id="authSubmit">GİRİŞ YAP <span>→</span></button><p class="form-note" id="authMessage">Favorilerini kaydetmek için hesabına giriş yap.</p></form></div></div>
+<script src="/app.js"></script>
+</body></html>
+===== PUBLIC APP.JS =====
+const API="/api";
+const state={page:"home",token:localStorage.getItem("nba_token"),user:null,teams:[],players:[],favorites:[],authMode:"login"};
+const $=s=>document.querySelector(s);
+const content=$("#content");
+const logo=(abbr)=>`https://a.espncdn.com/i/teamlogos/nba/500/${String(abbr||"").toLowerCase()}.png`;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(path,opts={}){const r=await fetch(API+path,{...opts,headers:{"Content-Type":"application/json",...(state.token?{Authorization:`Bearer ${state.token}`}:{}) ,...(opts.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||"Bir hata oluştu.");return d}
+function toast(msg){const el=$("#toast");el.textContent=msg;el.classList.add("show");setTimeout(()=>el.classList.remove("show"),2600)}
+function go(page){state.page=page;document.querySelectorAll(".nav-link").forEach(a=>a.classList.toggle("active",a.dataset.page===page));$("#pageName").textContent=({home:"GENEL BAKIŞ",scores:"MAÇ MERKEZİ",teams:"TAKIMLAR",players:"OYUNCULAR",standings:"PUAN DURUMU",compare:"KARŞILAŞTIR",favorites:"FAVORİLER"})[page];$("#sidebar").classList.remove("open");renderPage()}
+function header(title,desc,extra=""){return `<div class="page-heading"><div><div class="eyebrow">NBA ARENA / ${title}</div><h1>${title}</h1><p>${desc}</p></div>${extra}</div>`}
+function scoreCard(g){const live=g.state==="in";const date=new Date(g.date);return `<article class="score-card"><div class="score-top"><span>${live?'<b class="status-live">● CANLI</b>':esc(g.status.toUpperCase())}</span><span>${live?(g.clock||"")+(g.period?` · ${g.period}. ÇEYREK`:""):date.toLocaleString("tr-TR",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"})}</span></div>${teamScore(g.away)}<div class="score-divider"></div>${teamScore(g.home)}<div class="score-foot"><span>${esc(g.venue||"NBA")}</span><span>${g.state==="post"?"MAÇ SONU":g.state==="in"?"DEVAM EDİYOR":"PROGRAMDA"}</span></div></article>`}
+function teamScore(t){if(!t)return "";return `<div class="team-row"><img src="${esc(t.logo||logo(t.abbr))}" onerror="this.style.visibility='hidden'"><b>${esc(t.name)}</b><strong>${esc(t.score)}</strong></div>`}
+async function loadScores(){try{const d=await api("/scores");return d.events||[]}catch(e){toast(e.message);return []}}
+async function renderHome(){const [games,p]=await Promise.all([loadScores(),api("/players").catch(()=>({players:[]}))]);$("#homeScores").innerHTML=games.length?games.slice(0,3).map(scoreCard).join(""):`<div class="empty-card">Bugün için maç verisi bulunamadı.</div>`;$("#featuredPlayers").innerHTML=(p.players||[]).slice(0,4).map(playerCard).join("")}
+function playerCard(p){return `<article class="player-card" data-player="${esc(p.id)}"><span class="player-number">${p.number||"—"}</span><div class="player-position">${esc(p.position||"NBA PLAYER").toUpperCase()}</div><h3>${esc(p.name)}</h3><div class="player-team">${esc(p.team)}</div><div class="mini-stats"><div><b>${p.ppg}</b><small>SAYI</small></div><div><b>${p.rpg}</b><small>RİBAUND</small></div><div><b>${p.apg}</b><small>ASİST</small></div></div><button class="fav-btn" data-fav="player" data-id="${esc(p.id)}" data-name="${esc(p.name)}">☆ Favorile</button></article>`}
+async function renderPage(){if(state.page==="home"){content.innerHTML=homeMarkup();await renderHome();return}
+if(state.page==="scores"){content.innerHTML=header("MAÇ MERKEZİ","NBA maç programı, canlı skorlar ve maç sonuçları.")+`<div class="toolbar"><input class="search-input" id="scoreDate" type="date" value="${new Date().toISOString().slice(0,10)}"><button class="btn-primary" id="loadDate">MAÇLARI GETİR →</button></div><div class="score-grid" id="allScores"><div class="loading-card">Maçlar yükleniyor <span class="loader"></span></div></div>`;const draw=async(date="")=>{const d=await api("/scores"+(date?`?date=${date.replaceAll("-","")}`:"")).catch(e=>({events:[]}));$("#allScores").innerHTML=d.events?.length?d.events.map(scoreCard).join(""):`<div class="empty-card">Seçilen tarihte maç bulunamadı veya veriye ulaşılamadı.</div>`};await draw();$("#loadDate").onclick=()=>draw($("#scoreDate").value);return}
+if(state.page==="teams"){content.innerHTML=header("TAKIMLAR","30 takım. İki konferans. Tek hedef: şampiyonluk.")+`<div class="toolbar"><input class="search-input" id="teamSearch" placeholder="Takım ara..."><select class="filter-select" id="conference"><option value="">Tüm konferanslar</option><option>Eastern</option><option>Western</option></select></div><div class="team-grid" id="teamGrid"></div>`;const d=await api("/teams");state.teams=d.teams;drawTeams();$("#teamSearch").oninput=drawTeams;$("#conference").onchange=drawTeams;return}
+if(state.page==="players"){content.innerHTML=header("OYUNCULAR","Yıldızları keşfet, istatistikleri incele ve favorilerine ekle.")+`<div class="toolbar"><input class="search-input" id="playerSearch" placeholder="Oyuncu veya takım ara..."></div><div class="player-grid" id="playerGrid"></div><p class="form-note">Oyuncu kartlarındaki istatistikler arayüz prototipi için örnek sezon değerleridir; canlı oyuncu istatistikleri sonraki API entegrasyon adımında bağlanacaktır.</p>`;const d=await api("/players");state.players=d.players;drawPlayers();$("#playerSearch").oninput=drawPlayers;return}
+if(state.page==="standings"){content.innerHTML=header("PUAN DURUMU","Doğu ve Batı konferanslarının güncel lig tablosu.")+`<div id="standings" class="standings-wrap"><div class="loading-card">Sıralama yükleniyor <span class="loader"></span></div></div>`;try{const d=await api("/standings");const rows=d.standings||[];const make=(title,list)=>`<div class="table-panel"><div class="table-title">${title}</div><table><thead><tr><th>TAKIM</th><th>G</th><th>M</th><th>%</th></tr></thead><tbody>${list.map((t,i)=>`<tr><td><div class="rank-team"><span>${i+1}</span><img src="${esc(t.logo||logo(t.abbr))}" onerror="this.style.display='none'">${esc(t.name)}</div></td><td>${esc(t.wins)}</td><td>${esc(t.losses)}</td><td>${esc(t.winPct)}</td></tr>`).join("")||`<tr><td colspan="4">Veri bulunamadı.</td></tr>`}</tbody></table></div>`;$("#standings").innerHTML=make("EASTERN CONFERENCE",rows.slice(0,15))+make("WESTERN CONFERENCE",rows.slice(15,30));}catch(e){$("#standings").innerHTML=`<div class="empty-card">${esc(e.message)}</div>`}return}
+if(state.page==="compare"){content.innerHTML=header("KARŞILAŞTIR","İki yıldızın istatistiklerini yan yana değerlendir.")+`<div class="compare-panel"><div class="compare-selects"><label>OYUNCU 01<select class="filter-select" id="p1"></select></label><label>OYUNCU 02<select class="filter-select" id="p2"></select></label></div><div id="compareResult" class="compare-result"></div></div>`;const d=await api("/players");state.players=d.players;const opts=state.players.map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join("");$("#p1").innerHTML=opts;$("#p2").innerHTML=opts;$("#p2").selectedIndex=1;const draw=()=>{const a=state.players.find(p=>p.id===$("#p1").value),b=state.players.find(p=>p.id===$("#p2").value);$("#compareResult").innerHTML=[a,b].map(p=>`<div class="compare-player"><div class="eyebrow">${esc(p.team)}</div><h3>${esc(p.name)}</h3><p>${esc(p.position)}</p>${metric("Sayı",p.ppg)}${metric("Ribaund",p.rpg)}${metric("Asist",p.apg)}</div>`).join("")};$("#p1").onchange=draw;$("#p2").onchange=draw;draw();return}
+if(state.page==="favorites"){content.innerHTML=header("FAVORİLER","Takip ettiğin takım ve oyuncular burada.")+`<div id="favList" class="fav-list"></div>`;if(!state.token){$("#favList").innerHTML=`<div class="empty-card">Favorilerini görmek için <button class="fav-btn" id="favLogin">giriş yap</button>.</div>`;$("#favLogin").onclick=openAuth;return}try{const d=await api("/favorites");state.favorites=d.favorites;$("#favList").innerHTML=d.favorites.length?d.favorites.map(f=>`<div class="fav-item"><span>${f.type==="team"?"▦":"♟"}</span><b>${esc(f.name)}</b><small>${f.type==="team"?"TAKIM":"OYUNCU"}</small><button class="fav-btn" data-remove="${esc(f.type)}" data-id="${esc(f.id)}">Kaldır</button></div>`).join(""):`<div class="empty-card">Henüz favori eklemedin. Takımlar veya oyuncular sayfasından favori ekleyebilirsin.</div>`}catch(e){$("#favList").innerHTML=`<div class="empty-card">${esc(e.message)}</div>`}return}}
+function homeMarkup(){return `<section class="hero"><div class="hero-copy"><div class="eyebrow"><span class="eyebrow-line"></span> BASKETBOLUN MERKEZİ</div><h1>THE GAME<br><em>NEVER</em> STOPS.</h1><p>NBA dünyasındaki her şey tek sahada. Maçlar, yıldızlar, istatistikler ve çok daha fazlası.</p><div class="hero-actions"><button class="btn-primary" data-go="scores">MAÇLARI KEŞFET <span>→</span></button><button class="btn-ghost" data-go="teams">TAKIMLARI GÖR</button></div></div><div class="hero-art"><div class="hero-ring ring-one"></div><div class="hero-ring ring-two"></div><div class="hero-ball">🏀</div><div class="hero-stamp">BUILT<br>FOR THE<br><b>GAME</b></div><div class="hero-number">01</div></div><div class="hero-watermark">NBA</div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">SAHADAN HABERLER</div><h2>BUGÜNÜN <em>MAÇLARI</em></h2></div><button class="text-link" data-go="scores">TÜM MAÇLAR <span>→</span></button></div><div id="homeScores" class="score-grid"><div class="loading-card">Maç programı yükleniyor<span class="loader"></span></div></div></section><section class="section-block"><div class="section-head"><div><div class="eyebrow">NBA EVRENİ</div><h2>OYUNUN <em>YILDIZLARI</em></h2></div><button class="text-link" data-go="players">TÜM OYUNCULAR <span>→</span></button></div><div id="featuredPlayers" class="player-grid"></div></section><footer class="footer"><span>© 2026 NBA ARENA</span><span>MADE FOR THE LOVE OF THE GAME <b>●</b></span></footer>`}
+function metric(label,val){return `<div class="compare-metric"><span>${label}</span><b>${val}</b></div>`}
+function drawTeams(){const q=$("#teamSearch").value.toLowerCase(),c=$("#conference").value;const list=state.teams.filter(t=>(t.name+" "+t.abbr).toLowerCase().includes(q)&&(!c||t.conference===c));$("#teamGrid").innerHTML=list.map(t=>`<article class="team-card"><img class="team-logo" src="${logo(t.abbr)}" onerror="this.style.opacity='.15'"><h3>${esc(t.name)}</h3><p>${t.conference.toUpperCase()} CONFERENCE</p><button data-fav="team" data-id="${t.abbr}" data-name="${esc(t.name)}">☆ FAVORİYE EKLE</button></article>`).join("")}
+function drawPlayers(){const q=$("#playerSearch").value.toLowerCase();$("#playerGrid").innerHTML=state.players.filter(p=>(p.name+" "+p.team).toLowerCase().includes(q)).map(playerCard).join("")||`<div class="empty-card">Oyuncu bulunamadı.</div>`}
+function openAuth(){if(state.user){if(confirm("Oturumu kapatmak istiyor musun?")){state.token=null;state.user=null;localStorage.removeItem("nba_token");updateUser();go(state.page)}return}$("#authModal").classList.add("open")}
+function updateUser(){const el=$("#userMini");el.innerHTML=state.user?`<div class="avatar">${esc(state.user.name[0].toUpperCase())}</div><div><b>${esc(state.user.name)}</b><small>NBA ARENA ÜYESİ</small></div><button class="icon-btn" id="authOpen" title="Çıkış yap">↗</button>`:`<div class="avatar">G</div><div><b>Misafir</b><small>Hesabına giriş yap</small></div><button class="icon-btn" id="authOpen">↗</button>`;$("#authOpen").onclick=openAuth;$("#topAuth").textContent=state.user?"Çıkış Yap ↗":"Giriş Yap ↗"}
+function setAuthMode(mode){state.authMode=mode;document.querySelectorAll("[data-auth-mode]").forEach(b=>b.classList.toggle("selected",b.dataset.authMode===mode));$("#nameWrap").classList.toggle("hidden",mode==="login");$("#authTitle").innerHTML=mode==="login"?'OYUNA <em>GERİ DÖN.</em>':'OYUNA <em>KATIL.</em>' ;$("#authSubmit").innerHTML=(mode==="login"?"GİRİŞ YAP":"HESAP OLUŞTUR")+' <span>→</span>'}
+document.addEventListener("click",async e=>{const page=e.target.closest("[data-page],[data-go]");if(page){e.preventDefault();go(page.dataset.page||page.dataset.go);return}const fav=e.target.closest("[data-fav]");if(fav){if(!state.token){toast("Favori eklemek için giriş yapmalısın.");openAuth();return}try{await api("/favorites",{method:"POST",body:JSON.stringify({type:fav.dataset.fav,id:fav.dataset.id,name:fav.dataset.name})});toast("Favorilerine eklendi.");}catch(err){toast(err.message)}return}const rem=e.target.closest("[data-remove]");if(rem){await api(`/favorites/${rem.dataset.remove}/${rem.dataset.id}`,{method:"DELETE"});go("favorites");toast("Favorilerinden kaldırıldı.");return}if(e.target.closest("[data-player]")){const p=state.players.find(x=>x.id===e.target.closest("[data-player]").dataset.player);if(p)toast(`${p.name} · ${p.team}`)}});
+$("#authOpen").onclick=openAuth;$("#topAuth").onclick=openAuth;$("#authClose").onclick=()=>$("#authModal").classList.remove("open");$("#authModal").onclick=e=>{if(e.target.id==="authModal")$("#authModal").classList.remove("open")};document.querySelectorAll("[data-auth-mode]").forEach(b=>b.onclick=()=>setAuthMode(b.dataset.authMode));$("#authForm").onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target);try{const d=await api("/"+state.authMode,{method:"POST",body:JSON.stringify(Object.fromEntries(f))});state.token=d.token;state.user=d.user;localStorage.setItem("nba_token",d.token);$("#authModal").classList.remove("open");e.target.reset();updateUser();toast("NBA Arena'ya hoş geldin!");go(state.page)}catch(err){$("#authMessage").textContent=err.message}};
+$("#menuToggle").onclick=()=>$("#sidebar").classList.toggle("open");
+(async()=>{try{if(state.token){const d=await api("/me");state.user=d.user}}catch{state.token=null;localStorage.removeItem("nba_token")}updateUser();go("home")})();
+
+===== PUBLIC STYLES.CSS =====
+ :root{--bg:#090b10;--panel:#11151d;--panel2:#171d27;--line:#242b37;--muted:#8c96a6;--text:#f3f5f8;--orange:#ff6b2c;--orange2:#ff9a45;--green:#4dd69a;--font:'DM Sans',sans-serif;--display:'Barlow Condensed',sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px}button,a{font:inherit}button{cursor:pointer}.app-shell{min-height:100vh}.sidebar{width:248px;position:fixed;inset:0 auto 0 0;background:#0d1016;border-right:1px solid var(--line);padding:28px 18px 18px;display:flex;flex-direction:column;z-index:10}.brand{display:flex;align-items:center;gap:12px;color:#fff;text-decoration:none;font:800 23px var(--display);letter-spacing:.5px}.brand-mark{height:42px;width:42px;border-radius:12px;background:var(--orange);display:grid;place-items:center;font:900 29px var(--display);color:#101217;transform:skew(-5deg)}.brand-accent{color:var(--orange)}.brand small{display:block;color:#7c8797;font:600 8px var(--font);letter-spacing:2px;margin-top:1px}.side-label{margin:48px 0 14px 12px;color:#657080;font-size:10px;font-weight:700;letter-spacing:2px}.nav{display:grid;gap:6px}.nav-link{height:46px;padding:0 13px;display:flex;align-items:center;gap:13px;border-radius:8px;text-decoration:none;color:#9da6b4;font-size:13px;font-weight:600;position:relative}.nav-link>span{width:19px;font-size:18px;text-align:center;color:#7f8998}.nav-link:hover,.nav-link.active{background:#1b2029;color:#fff}.nav-link.active:before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:0 4px 4px 0;background:var(--orange)}.nav-link.active>span{color:var(--orange)}.live-dot,.green-dot{width:7px;height:7px;border-radius:50%;background:var(--green);display:inline-block;margin-left:auto;box-shadow:0 0 10px #4dd69a66}.sidebar-bottom{margin-top:auto}.season-card{display:flex;align-items:center;gap:12px;background:#171c25;border:1px solid #252d39;border-radius:10px;padding:13px;margin-bottom:18px}.season-icon{font-size:23px}.season-card b,.season-card small,.user-mini b,.user-mini small{display:block}.season-card b{font-size:10px;letter-spacing:.6px}.season-card small,.user-mini small{font-size:10px;color:var(--muted);margin-top:4px}.user-mini{border-top:1px solid var(--line);padding:17px 2px 0;display:flex;align-items:center;gap:10px}.avatar{width:34px;height:34px;background:#282f3b;border-radius:50%;display:grid;place-items:center;color:var(--orange);font-weight:800}.user-mini b{font-size:12px}.user-mini>div:nth-child(2){flex:1}.icon-btn{background:transparent;border:0;color:#9ca5b2;font-size:18px}.main{margin-left:248px;min-height:100vh}.topbar{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 4.2%;background:#0b0e13}.breadcrumb{font-size:10px;font-weight:700;letter-spacing:1.5px;color:#737e8e}.breadcrumb span{margin:0 10px;color:#3e4652}.breadcrumb b{color:#e9edf3}.top-actions{display:flex;align-items:center;gap:22px}.season-pill{font-size:10px;letter-spacing:.8px;color:#aeb7c4}.season-pill .green-dot{margin-right:8px}.top-login{border:1px solid #343c49;border-radius:6px;background:transparent;color:#fff;padding:9px 13px;font-size:11px;font-weight:700}.top-login span{color:var(--orange);margin-left:10px}.content{max-width:1500px;margin:auto;padding:30px 4.2% 20px}.hero{min-height:350px;background:linear-gradient(110deg,#171c25 0%,#121720 53%,#241a17 100%);border:1px solid #2a303b;border-radius:13px;position:relative;overflow:hidden;padding:45px 5%;display:flex;align-items:center}.hero-copy{position:relative;z-index:2;max-width:520px}.eyebrow{font-size:9px;letter-spacing:2.1px;font-weight:800;color:var(--orange);display:flex;align-items:center;gap:9px}.eyebrow-line{width:24px;height:2px;background:var(--orange)}h1,h2,h3,p{margin-top:0}h1{font:900 clamp(54px,6.6vw,88px)/.83 var(--display);letter-spacing:-1px;margin:22px 0 19px}h1 em,h2 em{font-style:normal;color:var(--orange)}.hero-copy p{max-width:390px;color:#9ca6b5;font-size:13px;line-height:1.8}.hero-actions{display:flex;gap:11px;margin-top:25px}.btn-primary,.btn-ghost{border:0;border-radius:5px;padding:13px 17px;font-size:10px;letter-spacing:.7px;font-weight:800}.btn-primary{background:var(--orange);color:#17110e}.btn-primary span{font-size:17px;margin-left:18px}.btn-primary:hover{background:#ff874d}.btn-ghost{background:#282f3a;color:#e8ebf0;border:1px solid #39414e}.hero-art{position:absolute;right:9%;top:50%;transform:translateY(-50%);width:360px;height:330px;display:grid;place-items:center}.hero-ring{position:absolute;border:1px solid #ff87452b;border-radius:50%;transform:rotate(-22deg)}.ring-one{width:310px;height:230px}.ring-two{width:250px;height:310px;transform:rotate(35deg)}.hero-ball{font-size:190px;filter:drop-shadow(0 25px 25px #0009);transform:rotate(-19deg);z-index:1}.hero-stamp{position:absolute;right:-20px;bottom:36px;z-index:2;font:800 19px/.9 var(--display);letter-spacing:1px;color:#fff;transform:rotate(-8deg);text-shadow:0 3px 15px #000}.hero-stamp b{color:var(--orange);font-size:29px}.hero-number{position:absolute;right:0;top:0;color:#ffffff10;font:900 100px var(--display)}.hero-watermark{position:absolute;right:0;bottom:-55px;font:900 220px var(--display);color:#ffffff06;pointer-events:none}.section-block{margin-top:42px}.section-head{display:flex;align-items:end;justify-content:space-between;margin-bottom:17px}.section-head h2{font:800 29px var(--display);letter-spacing:.5px;margin:7px 0 0}.text-link{background:none;border:0;color:#c3cad4;font-size:9px;font-weight:800;letter-spacing:1px}.text-link span{color:var(--orange);font-size:16px;margin-left:10px}.score-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px}.score-card,.loading-card,.empty-card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:17px}.score-top{display:flex;justify-content:space-between;color:#7e8998;font-size:9px;letter-spacing:.6px;margin-bottom:18px}.status-live{color:#ff7554}.team-row{display:flex;align-items:center;gap:10px;margin:11px 0}.team-row img{width:27px;height:27px;object-fit:contain}.team-row b{font-size:12px;flex:1}.team-row strong{font:700 19px var(--display)}.score-divider{height:1px;background:#252c37;margin:13px 0}.score-foot{color:#7e8998;font-size:9px;display:flex;justify-content:space-between}.player-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}.player-card{background:linear-gradient(145deg,#171d27,#10141b);border:1px solid var(--line);border-radius:9px;padding:17px;position:relative;overflow:hidden;cursor:pointer}.player-card:hover,.team-card:hover{border-color:#75412c;transform:translateY(-2px)}.player-number{position:absolute;right:12px;top:2px;color:#ffffff0b;font:900 74px var(--display)}.player-position{color:var(--orange);font-size:9px;font-weight:800;letter-spacing:1px}.player-card h3{font:700 23px var(--display);margin:12px 0 3px}.player-team{font-size:10px;color:var(--muted)}.mini-stats{display:flex;gap:15px;margin-top:19px;padding-top:13px;border-top:1px solid var(--line)}.mini-stats b{display:block;font:700 18px var(--display)}.mini-stats small{font-size:8px;color:#8993a2;letter-spacing:.7px}.footer{border-top:1px solid var(--line);margin-top:48px;padding:20px 0;display:flex;justify-content:space-between;color:#626d7c;font-size:9px;letter-spacing:1px}.footer b{color:var(--orange);margin-left:7px}.page-heading{display:flex;justify-content:space-between;align-items:end;margin:18px 0 25px}.page-heading h1{font-size:52px;margin:8px 0 0}.page-heading p{color:var(--muted);font-size:12px;margin:0}.search-input,.filter-select{background:#151a23;border:1px solid #303846;color:#f3f5f8;border-radius:6px;padding:12px 14px;outline:none;font:12px var(--font)}.search-input:focus,.filter-select:focus{border-color:var(--orange)}.toolbar{display:flex;gap:10px;margin-bottom:18px}.toolbar .search-input{min-width:240px;flex:1}.team-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}.team-card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:18px 14px;text-align:center;transition:.2s;cursor:pointer}.team-logo{width:58px;height:58px;object-fit:contain;margin:0 auto 12px;display:block}.team-card h3{font:700 19px var(--display);margin:0 0 4px}.team-card p{font-size:9px;color:var(--muted);margin:0}.team-card button,.fav-btn{border:1px solid #343d4a;background:#1a202a;color:#aeb8c5;border-radius:5px;padding:7px 10px;font-size:9px;margin-top:13px}.team-card button:hover,.fav-btn:hover{color:var(--orange);border-color:var(--orange)}.standings-wrap{display:grid;grid-template-columns:1fr 1fr;gap:16px}.table-panel{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}.table-title{padding:16px 18px;font:700 21px var(--display);border-bottom:1px solid var(--line)}table{width:100%;border-collapse:collapse;text-align:left}th{font-size:8px;letter-spacing:1px;color:#788393;padding:12px 10px}td{padding:11px 10px;border-top:1px solid #202733;font-size:10px;color:#c9d0d9}td:first-child,th:first-child{padding-left:17px}.rank-team{display:flex;align-items:center;gap:8px;font-weight:700}.rank-team img{width:20px;height:20px;object-fit:contain}.empty-card{text-align:center;color:var(--muted);padding:35px}.loading-card{grid-column:1/-1;color:var(--muted);display:flex;justify-content:space-between}.loader{width:15px;height:15px;border:2px solid #424b58;border-top-color:var(--orange);border-radius:50%;animation:spin .7s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.compare-panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:22px}.compare-selects{display:grid;grid-template-columns:1fr 1fr;gap:14px}.compare-result{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}.compare-player{background:#171d27;border-radius:8px;padding:20px;text-align:center}.compare-player h3{font:700 26px var(--display);margin:10px 0 4px}.compare-player p{font-size:10px;color:var(--muted)}.compare-metric{display:flex;justify-content:space-between;border-top:1px solid #303846;padding:12px 5px;font-size:11px}.compare-metric b{color:var(--orange)}.fav-list{display:grid;gap:10px}.fav-item{display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--line);padding:14px;border-radius:8px}.fav-item b{flex:1}.fav-item small{color:var(--muted)}.modal-backdrop{display:none;position:fixed;inset:0;background:#000b;z-index:30;align-items:center;justify-content:center;padding:20px}.modal-backdrop.open{display:flex}.modal{width:min(420px,100%);background:#121720;border:1px solid #343d4a;border-radius:12px;padding:30px;position:relative;box-shadow:0 20px 80px #0009}.modal-close{position:absolute;right:17px;top:12px;background:none;border:0;color:#aab3bf;font-size:25px}.modal h2{font:800 38px var(--display);margin:10px 0 20px}.auth-tabs{display:flex;border-bottom:1px solid var(--line);margin-bottom:20px}.auth-tabs button{flex:1;background:none;border:0;color:#8993a2;padding:12px;font-size:10px;font-weight:800}.auth-tabs button.selected{color:var(--orange);border-bottom:2px solid var(--orange)}form label{display:block;font-size:10px;color:#aeb8c5;margin-bottom:14px}form input{display:block;width:100%;margin-top:7px;background:#0b0f15;border:1px solid #303846;border-radius:6px;padding:13px;color:white;outline:none}form input:focus{border-color:var(--orange)}.full{width:100%;margin-top:7px}.form-note{font-size:10px;color:var(--muted);margin:14px 0 0}.hidden{display:none}.toast{position:fixed;bottom:25px;right:25px;background:#202a35;border:1px solid #3c4a59;padding:13px 18px;border-radius:7px;color:#fff;font-size:12px;opacity:0;transform:translateY(10px);transition:.25s;z-index:50;pointer-events:none}.toast.show{opacity:1;transform:translateY(0)}.mobile-menu{display:none}
+@media(max-width:1100px){.team-grid{grid-template-columns:repeat(4,1fr)}.player-grid{grid-template-columns:repeat(2,1fr)}.hero-art{right:1%;opacity:.8}.score-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:760px){.sidebar{transform:translateX(-100%);transition:.25s;width:260px;box-shadow:15px 0 40px #0008}.sidebar.open{transform:translateX(0)}.main{margin-left:0}.topbar{height:60px;padding:0 18px}.mobile-menu{display:block;margin-right:12px}.breadcrumb{margin-right:auto;font-size:9px}.season-pill{display:none}.content{padding:20px 16px}.hero{min-height:410px;padding:30px 25px;align-items:flex-start}.hero-copy{max-width:100%}.hero-art{width:200px;height:190px;right:-14px;top:auto;bottom:-3px;transform:none;opacity:.55}.hero-ball{font-size:110px}.ring-one{width:180px;height:130px}.ring-two{width:140px;height:180px}.hero-stamp{font-size:12px;right:8px;bottom:20px}.hero-number{font-size:60px}.hero-watermark{font-size:120px}.hero-copy p{max-width:270px}.hero-actions{flex-wrap:wrap}.section-block{margin-top:32px}.section-head h2{font-size:25px}.score-grid{grid-template-columns:1fr}.player-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.team-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.standings-wrap{grid-template-columns:1fr}.page-heading{display:block}.page-heading h1{font-size:43px}.page-heading p{margin-top:8px}.toolbar{flex-wrap:wrap}.toolbar .search-input{min-width:100%}.compare-selects,.compare-result{grid-template-columns:1fr}.footer{font-size:8px;gap:10px}.top-login{padding:8px}.content>.page-heading+.toolbar{margin-top:20px}}
+@media(max-width:380px){.player-grid{grid-template-columns:1fr}.hero h1{font-size:55px}.top-login{font-size:9px}}
